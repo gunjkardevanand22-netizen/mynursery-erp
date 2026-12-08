@@ -1,0 +1,48 @@
+appId: com.axiomate.mynursery
+productName: My Nursery (ANM)
+copyright: Copyright © 2026 Axiomate Nursery Management
+
+directories:
+  output: release
+  buildResources: build-resources
+
+files:
+  - dist/**
+  - server-dist/**
+  - electron/**
+  - config/license-public-key.pem
+  - schema.sql
+  - public/**
+  - package.json
+  - "!publisher-tools/**"
+  - "!data/**"
+  - "!docs/**"
+  - "!**/*.pem.bak"
+  - "!**/private/**"
+  - "!.env"
+  - "!.env.*"
+
+extraResources:
+  - from: config/license-public-key.pem
+    to: config/license-public-key.pem
+
+asar: true
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  artifactName: MyNursery-Setup.exe
+  requestedExecutionLevel: asInvoker
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: My Nursery (ANM)
+  runAfterFinish: true
+  deleteAppDataOnUninstall: false
+  include: electron/installer.nsh
