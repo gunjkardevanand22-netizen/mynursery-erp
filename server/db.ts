@@ -260,9 +260,10 @@ export async function seedNurseryWorkspace(
 ): Promise<void> {
   const db = getDb();
   await db.prepare(
-    `INSERT INTO nursery_settings (id, nursery_id, nursery_name, owner_name, mobile, email, default_language)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run(nurseryId, nurseryId, nurseryName, ownerName, phone, email, language);
+    `INSERT INTO nursery_settings
+       (id, nursery_id, nursery_name, owner_name, mobile, email, address, invoice_footer, invoice_terms, default_language)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(nurseryId, nurseryId, nurseryName, ownerName, phone, email, '', '', '', language);
 
   const defaultCategories: Array<[string, string, string]> = [
     ['Vegetable Seeds', 'भाजीपाला बियाणे', 'SEEDS'],
@@ -297,10 +298,10 @@ export async function seedNurseryWorkspace(
     ['Packaging & Tools', 'पॅकिंग आणि अवजारे', 'OTHER_MATERIALS'],
   ];
   const insertCategory = db.prepare(
-    `INSERT INTO categories (nursery_id, name, name_mr, product_type) VALUES (?, ?, ?, ?)`
+    `INSERT INTO categories (nursery_id, name, name_mr, product_type, description) VALUES (?, ?, ?, ?, ?)`
   );
   for (const [name, nameMr, type] of defaultCategories) {
-    await insertCategory.run(nurseryId, name, nameMr, type);
+    await insertCategory.run(nurseryId, name, nameMr, type, '');
   }
 
   const defaultExpenseCategories: Array<[string, string]> = [

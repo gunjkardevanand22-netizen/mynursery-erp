@@ -78,6 +78,12 @@ against an empty staging database first. For an existing nursery database,
 backup/export and import it into a separate staging database, then compare data
 before considering a production migration.
 
+The schema uses `VARCHAR` for bounded labels, dates, and codes. Unbounded notes,
+descriptions, and other free-form fields remain `TEXT` without literal defaults,
+which TiDB does not accept for these types. The application supplies empty
+values when creating its default settings, categories, and update-history rows.
+Manual SQL inserts into those `NOT NULL` `TEXT` columns must also supply a value.
+
 ## 4. Map TiDB values to application variables
 
 Open TiDB **Connect** and copy the values shown for the selected Starter

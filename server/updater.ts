@@ -191,8 +191,9 @@ export async function recoverInterruptedUpdatesOnStartup(): Promise<InterruptedU
       ).run(nowISO(), parsed.historyId);
     } else {
       await db.prepare(
-        `INSERT INTO update_history (from_version, to_version, status, backup_filename, error_message, started_at, completed_at)
-         VALUES (?, ?, 'INTERRUPTED', ?, 'Detected incomplete update marker on startup. Live database preserved.', ?, ?)`
+        `INSERT INTO update_history
+           (from_version, to_version, status, backup_filename, release_notes, package_path, error_message, started_at, completed_at)
+         VALUES (?, ?, 'INTERRUPTED', ?, '', '', 'Detected incomplete update marker on startup. Live database preserved.', ?, ?)`
       ).run(
         parsed.fromVersion || getAppVersion(),
         parsed.toVersion || 'unknown',
@@ -333,8 +334,8 @@ export async function stageAndVerifyUpdate(options: {
   const insertRes = await db
     .prepare(
       `INSERT INTO update_history
-        (from_version, to_version, status, release_notes, package_sha256, backup_filename, started_at)
-       VALUES (?, ?, 'DOWNLOADING', ?, ?, ?, ?)`
+        (from_version, to_version, status, release_notes, package_sha256, package_path, backup_filename, error_message, started_at)
+       VALUES (?, ?, 'DOWNLOADING', ?, ?, '', ?, '', ?)`
     )
     .run(
       currentVersion,
@@ -565,8 +566,9 @@ export function registerUpdateRoutes(app: Express): void {
 
       const db = getDb();
       await db.prepare(
-        `INSERT INTO update_history (from_version, to_version, status, backup_filename, release_notes, started_at, completed_at)
-         VALUES (?, ?, 'ROLLED_BACK', ?, ?, ?, ?)`
+        `INSERT INTO update_history
+           (from_version, to_version, status, backup_filename, release_notes, package_path, error_message, started_at, completed_at)
+         VALUES (?, ?, 'ROLLED_BACK', ?, ?, '', '', ?, ?)`
       ).run(
         getAppVersion(),
         getAppVersion(),

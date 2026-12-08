@@ -90,7 +90,7 @@ async function openRegistry() {
       mobile VARCHAR(64) NOT NULL DEFAULT '',
       email VARCHAR(255) NOT NULL DEFAULT '',
       city VARCHAR(255) NOT NULL DEFAULT '',
-      notes TEXT NOT NULL DEFAULT (''),
+      notes TEXT NOT NULL,
       created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
     `CREATE TABLE IF NOT EXISTS publisher_licenses (
@@ -120,7 +120,7 @@ async function openRegistry() {
       id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
       version VARCHAR(64) NOT NULL UNIQUE,
       release_date DATE NOT NULL,
-      release_notes TEXT NOT NULL DEFAULT (''),
+      release_notes TEXT NOT NULL,
       download_url VARCHAR(2048) NOT NULL DEFAULT '',
       package_sha256 VARCHAR(128) NOT NULL DEFAULT '',
       created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP

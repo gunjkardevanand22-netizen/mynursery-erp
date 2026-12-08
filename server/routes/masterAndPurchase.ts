@@ -250,9 +250,10 @@ export function registerMasterAndPurchaseRoutes(app: Express): void {
         if (!exists) {
           const code = await nextCode('PRD', 'products', 'product_code', nurseryId);
           await txDb.prepare(
-            `INSERT INTO products (nursery_id, product_code, name, name_mr, category_id, product_type, unit, variety, min_stock_level, default_purchase_rate, default_selling_rate, is_reusable)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-          ).run(nurseryId, code, name, nameMr, catId, pType, unit, variety, minStk, pRate, sRate, reusable);
+            `INSERT INTO products
+               (nursery_id, product_code, name, name_mr, category_id, product_type, unit, variety, description, min_stock_level, default_purchase_rate, default_selling_rate, is_reusable)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ).run(nurseryId, code, name, nameMr, catId, pType, unit, variety, '', minStk, pRate, sRate, reusable);
           inserted += 1;
         }
       }

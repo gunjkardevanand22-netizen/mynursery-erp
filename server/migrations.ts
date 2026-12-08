@@ -155,13 +155,17 @@ const MIGRATIONS: MigrationDef[] = [
         ['backup_type', `VARCHAR(32) NOT NULL DEFAULT 'MANUAL'`],
         ['sha256', `VARCHAR(64) NOT NULL DEFAULT ''`],
         ['verified', 'TINYINT(1) NOT NULL DEFAULT 0'],
-        ['notes', `TEXT NOT NULL DEFAULT ('')`],
       ] as const;
       for (const [column, definition] of backupColumns) {
         if (!(await hasColumn('backups', column))) {
           await db.exec(`ALTER TABLE backups ADD COLUMN ${column} ${definition}`);
         }
       }
+      if (!(await hasColumn('backups', 'notes'))) {
+        await db.exec('ALTER TABLE backups ADD COLUMN notes TEXT NULL');
+      }
+      await db.exec("UPDATE backups SET notes = '' WHERE notes IS NULL");
+      await db.exec('ALTER TABLE backups MODIFY COLUMN notes TEXT NOT NULL');
 
       await db.exec(`
         CREATE TABLE IF NOT EXISTS update_history (
@@ -169,11 +173,11 @@ const MIGRATIONS: MigrationDef[] = [
           from_version VARCHAR(255) NOT NULL,
           to_version VARCHAR(255) NOT NULL,
           status VARCHAR(32) NOT NULL,
-          release_notes TEXT NOT NULL DEFAULT (''),
+          release_notes TEXT NOT NULL,
           package_sha256 VARCHAR(64) NOT NULL DEFAULT '',
-          package_path TEXT NOT NULL DEFAULT (''),
+          package_path TEXT NOT NULL,
           backup_filename VARCHAR(255) NOT NULL DEFAULT '',
-          error_message TEXT NOT NULL DEFAULT (''),
+          error_message TEXT NOT NULL,
           started_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
           completed_at DATETIME NULL
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
