@@ -7,7 +7,7 @@ are unknown.
 
 ## Verified deployment configuration
 
-- `render.yaml` defines a free Node web service, `npm ci && npm run build`,
+- `render.yaml` defines a free Node web service, `npm ci --include=dev && npm run build`,
   `npm start`, and `/health`.
 - `package.json` requires Node.js `>=22.12.0`; its production start command
   runs `node server-dist/server.mjs`, created by the build.
@@ -184,7 +184,7 @@ No sample records or accounts are created by this runbook.
 1. Confirm the repository is on the intended GitHub branch and includes
    `package-lock.json`, `render.yaml`, and the built-source inputs.
 2. Create the Render Blueprint or Web Service using:
-   - Build: `npm ci && npm run build`
+   - Build: `npm ci --include=dev && npm run build`
    - Start: `npm start`
    - Health check: `/health`
    - Node: `22.12.0` or newer

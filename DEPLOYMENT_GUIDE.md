@@ -87,7 +87,7 @@ Never commit `.env` or paste a production password into source control.
    create a **Web Service** from that repository.
 2. The included `render.yaml` configures a free Node web service and its health
    check. For a manually created service, use:
-   - **Build Command:** `npm ci && npm run build`
+   - **Build Command:** `npm ci --include=dev && npm run build`
    - **Start Command:** `npm start`
    - **Health Check Path:** `/health`
 3. Use Node.js 22.12 or newer. `package.json` declares
@@ -164,7 +164,7 @@ to this service, which is not configured in this same-origin deployment.
 ## Troubleshooting
 
 - **Build fails:** confirm the repository has `package-lock.json`; Render runs
-  `npm ci`. Check that Node 22.12+ is selected.
+  `npm ci --include=dev` to install build-time tools. Check that Node 22.12+ is selected.
 - **Database connection fails:** verify host, port, name, username, password,
   provider network access, and TLS. Production forces verified TLS; provide
   `DB_SSL_CA` only when the provider requires its CA.
