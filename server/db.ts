@@ -10,6 +10,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 function sanitizeCustomerSlug(raw: string): string {
   const cleaned = raw.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
@@ -224,7 +225,9 @@ export async function nextCode(
 
 export async function initializeDatabase(): Promise<void> {
   const db = getDb();
-  const schemaSql = fs.readFileSync(path.resolve(process.cwd(), 'schema.sql'), 'utf8')
+  const schemaPath = fileURLToPath(new URL('../schema.sql', import.meta.url));
+  console.info(`[database] Loading runtime schema from ${schemaPath}`);
+  const schemaSql = fs.readFileSync(schemaPath, 'utf8')
     .replace(/^\s*CREATE\s+DATABASE\s+IF\s+NOT\s+EXISTS\s+[^;]+;\s*$/gim, '')
     .replace(/^\s*USE\s+[^;]+;\s*$/gim, '');
   await db.exec(schemaSql);
