@@ -212,8 +212,8 @@ No sample records or accounts are created by this runbook.
   requirements.
 - [ ] Production backup is complete and recoverable.
 - [ ] Render build succeeded and `npm start` is running.
-- [ ] Logs confirm DB verification, initialization/migrations, and listener
-  startup; no secret values are exposed in logs.
+- [ ] Logs confirm the listener starts first, followed by DB verification and
+  initialization/migrations; no secret values are exposed in logs.
 - [ ] `/health` returns JSON before enabling user traffic.
 
 ## F. Health check validation steps
@@ -227,7 +227,9 @@ Local staging:
    Invoke-RestMethod http://127.0.0.1:3101/health
    ```
 
-3. Confirm JSON contains `status: "ok"` and `service: "my-nursery-erp"`.
+3. During initialization, expect HTTP 503 with `status: "starting"`; once
+   startup completes, confirm HTTP 200 with `status: "ok"` and
+   `service: "my-nursery-erp"`.
 4. If the response is HTML, confirm the request reached the production
    `npm start` process and not a Vite development process or the wrong port.
 

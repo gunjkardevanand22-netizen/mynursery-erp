@@ -186,10 +186,10 @@ client connection validates the endpoint independently of the application.
 1. Confirm all database variables are saved in Render and the TiDB firewall
    includes the Render service's outbound ranges.
 2. Deploy using the repository's build/start commands.
-3. Wait for startup logs to show DB verification, initialization/migrations,
-   and listener startup.
-4. Request `https://<render-service>.onrender.com/health`; expect JSON with
-   `"status":"ok"`.
+3. Confirm the listener binds first, then wait for startup logs to show DB
+   verification and initialization/migrations.
+4. While initialization runs, `/health` may return HTTP 503 with
+   `"status":"starting"`. Wait for HTTP 200 with `"status":"ok"` before login.
 5. If startup fails, check the exact host, port `4000`, prefixed user, password,
    database existence, firewall rules, and TLS/CA error. Do not paste secrets
    into logs or support messages.

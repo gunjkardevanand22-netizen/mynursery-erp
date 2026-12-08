@@ -137,7 +137,9 @@ to this service, which is not configured in this same-origin deployment.
 
 1. Trigger the first deploy and check Render's build and runtime logs.
 2. Open `https://YOUR-SERVICE.onrender.com/health`; expect JSON with
-   `"status":"ok"`. `/api/health` is retained as an alias.
+   `"status":"starting"` with HTTP 503 while database initialization runs, then
+   `"status":"ok"` with HTTP 200 after startup completes. `/api/health` is
+   retained as an alias and follows the same readiness status.
 3. Open the root service URL, sign in with the Super Admin credentials, and
    change the bootstrap password after initial access.
 4. Create two test nurseries using the Super Admin panel. Create one test user
@@ -173,8 +175,9 @@ to this service, which is not configured in this same-origin deployment.
 - **No Super Admin on a fresh database:** set valid bootstrap username/password
   before first startup. A password must be at least 12 characters.
 - **Health check fails:** inspect startup logs for database connectivity or
-  migration errors. The service does not listen until database initialization
-  and migrations finish.
+  migration errors. The service binds Render's port before database
+  initialization; a 503 health response means startup is still in progress.
+  Database startup failures are logged and stop the process.
 - **Cross-origin request rejected:** use the same Render origin, or set an
   exact origin in `CORS_ORIGINS`; do not use a wildcard.
 - **Unexpected migration issue:** stop the deployment, preserve the database,
