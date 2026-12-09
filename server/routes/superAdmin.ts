@@ -39,9 +39,13 @@ export function registerSuperAdminRoutes(app: Express): void {
               n.status, n.created_at, u.username AS admin_username, u.email AS admin_email,
               COALESCE(f.farmer_count, 0) AS farmer_count, COALESCE(s.sale_count, 0) AS sale_count
        FROM nurseries n
-       LEFT JOIN users u ON u.id = (
-         SELECT MIN(admin.id) FROM users admin WHERE admin.nursery_id = n.id AND admin.role = 'nursery_admin'
-       )
+       LEFT JOIN (
+         SELECT nursery_id, MIN(id) AS admin_id
+         FROM users
+         WHERE role = 'nursery_admin'
+         GROUP BY nursery_id
+       ) au ON au.nursery_id = n.id
+       LEFT JOIN users u ON u.id = au.admin_id
        LEFT JOIN (SELECT nursery_id, COUNT(*) AS farmer_count FROM farmers GROUP BY nursery_id) f
          ON f.nursery_id = n.id
        LEFT JOIN (SELECT nursery_id, COUNT(*) AS sale_count FROM sales GROUP BY nursery_id) s
