@@ -1065,8 +1065,7 @@ CREATE TABLE IF NOT EXISTS biometric_devices (
   KEY idx_biometric_devices_nursery_status (nursery_id, status),
   UNIQUE KEY uq_biometric_devices_nursery_id (nursery_id, id),
   CONSTRAINT fk_biometric_devices_nursery FOREIGN KEY (nursery_id) REFERENCES nurseries(id),
-  CONSTRAINT fk_biometric_devices_creator FOREIGN KEY (created_by) REFERENCES users(id),
-  CONSTRAINT fk_biometric_devices_creator_tenant FOREIGN KEY (nursery_id, created_by) REFERENCES users(nursery_id, id)
+  CONSTRAINT fk_biometric_devices_creator FOREIGN KEY (created_by) REFERENCES users(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS biometric_device_mappings (
@@ -1090,11 +1089,7 @@ CREATE TABLE IF NOT EXISTS biometric_device_mappings (
   CONSTRAINT fk_biometric_mapping_device FOREIGN KEY (device_id) REFERENCES biometric_devices(id),
   CONSTRAINT fk_biometric_mapping_staff FOREIGN KEY (staff_user_id) REFERENCES users(id),
   CONSTRAINT fk_biometric_mapping_labour FOREIGN KEY (labour_id) REFERENCES labour(id),
-  CONSTRAINT fk_biometric_mapping_creator FOREIGN KEY (created_by) REFERENCES users(id),
-  CONSTRAINT fk_biometric_mapping_device_tenant FOREIGN KEY (nursery_id, device_id) REFERENCES biometric_devices(nursery_id, id),
-  CONSTRAINT fk_biometric_mapping_staff_tenant FOREIGN KEY (nursery_id, staff_user_id) REFERENCES users(nursery_id, id),
-  CONSTRAINT fk_biometric_mapping_labour_tenant FOREIGN KEY (nursery_id, labour_id) REFERENCES labour(nursery_id, id),
-  CONSTRAINT fk_biometric_mapping_creator_tenant FOREIGN KEY (nursery_id, created_by) REFERENCES users(nursery_id, id)
+  CONSTRAINT fk_biometric_mapping_creator FOREIGN KEY (created_by) REFERENCES users(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS attendance_imports (
@@ -1151,9 +1146,7 @@ CREATE TABLE IF NOT EXISTS salary_profiles (
   ),
   CONSTRAINT fk_salary_profiles_nursery FOREIGN KEY (nursery_id) REFERENCES nurseries(id),
   CONSTRAINT fk_salary_profiles_staff FOREIGN KEY (staff_user_id) REFERENCES users(id),
-  CONSTRAINT fk_salary_profiles_labour FOREIGN KEY (labour_id) REFERENCES labour(id),
-  CONSTRAINT fk_salary_profiles_staff_tenant FOREIGN KEY (nursery_id, staff_user_id) REFERENCES users(nursery_id, id),
-  CONSTRAINT fk_salary_profiles_labour_tenant FOREIGN KEY (nursery_id, labour_id) REFERENCES labour(nursery_id, id)
+  CONSTRAINT fk_salary_profiles_labour FOREIGN KEY (labour_id) REFERENCES labour(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS attendance_logs (
@@ -1185,11 +1178,7 @@ CREATE TABLE IF NOT EXISTS attendance_logs (
   CONSTRAINT fk_attendance_staff FOREIGN KEY (staff_user_id) REFERENCES users(id),
   CONSTRAINT fk_attendance_labour FOREIGN KEY (labour_id) REFERENCES labour(id),
   CONSTRAINT fk_attendance_device FOREIGN KEY (device_id) REFERENCES biometric_devices(id),
-  CONSTRAINT fk_attendance_creator FOREIGN KEY (created_by) REFERENCES users(id),
-  CONSTRAINT fk_attendance_staff_tenant FOREIGN KEY (nursery_id, staff_user_id) REFERENCES users(nursery_id, id),
-  CONSTRAINT fk_attendance_labour_tenant FOREIGN KEY (nursery_id, labour_id) REFERENCES labour(nursery_id, id),
-  CONSTRAINT fk_attendance_device_tenant FOREIGN KEY (nursery_id, device_id) REFERENCES biometric_devices(nursery_id, id),
-  CONSTRAINT fk_attendance_creator_tenant FOREIGN KEY (nursery_id, created_by) REFERENCES users(nursery_id, id)
+  CONSTRAINT fk_attendance_creator FOREIGN KEY (created_by) REFERENCES users(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS attendance_summary (
@@ -1214,9 +1203,7 @@ CREATE TABLE IF NOT EXISTS attendance_summary (
   ),
   CONSTRAINT fk_attendance_summary_nursery FOREIGN KEY (nursery_id) REFERENCES nurseries(id),
   CONSTRAINT fk_attendance_summary_staff FOREIGN KEY (staff_user_id) REFERENCES users(id),
-  CONSTRAINT fk_attendance_summary_labour FOREIGN KEY (labour_id) REFERENCES labour(id),
-  CONSTRAINT fk_attendance_summary_staff_tenant FOREIGN KEY (nursery_id, staff_user_id) REFERENCES users(nursery_id, id),
-  CONSTRAINT fk_attendance_summary_labour_tenant FOREIGN KEY (nursery_id, labour_id) REFERENCES labour(nursery_id, id)
+  CONSTRAINT fk_attendance_summary_labour FOREIGN KEY (labour_id) REFERENCES labour(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS salary_records (
@@ -1257,10 +1244,7 @@ CREATE TABLE IF NOT EXISTS salary_records (
   CONSTRAINT fk_salary_records_nursery FOREIGN KEY (nursery_id) REFERENCES nurseries(id),
   CONSTRAINT fk_salary_records_staff FOREIGN KEY (staff_user_id) REFERENCES users(id),
   CONSTRAINT fk_salary_records_labour FOREIGN KEY (labour_id) REFERENCES labour(id),
-  CONSTRAINT fk_salary_records_creator FOREIGN KEY (created_by) REFERENCES users(id),
-  CONSTRAINT fk_salary_records_staff_tenant FOREIGN KEY (nursery_id, staff_user_id) REFERENCES users(nursery_id, id),
-  CONSTRAINT fk_salary_records_labour_tenant FOREIGN KEY (nursery_id, labour_id) REFERENCES labour(nursery_id, id),
-  CONSTRAINT fk_salary_records_creator_tenant FOREIGN KEY (nursery_id, created_by) REFERENCES users(nursery_id, id)
+  CONSTRAINT fk_salary_records_creator FOREIGN KEY (created_by) REFERENCES users(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS salary_payments (
@@ -1279,9 +1263,7 @@ CREATE TABLE IF NOT EXISTS salary_payments (
   KEY idx_salary_payments_record (nursery_id, salary_record_id, id),
   CONSTRAINT fk_salary_payments_nursery FOREIGN KEY (nursery_id) REFERENCES nurseries(id),
   CONSTRAINT fk_salary_payments_record FOREIGN KEY (salary_record_id) REFERENCES salary_records(id),
-  CONSTRAINT fk_salary_payments_creator FOREIGN KEY (created_by) REFERENCES users(id),
-  CONSTRAINT fk_salary_payments_record_tenant FOREIGN KEY (nursery_id, salary_record_id) REFERENCES salary_records(nursery_id, id),
-  CONSTRAINT fk_salary_payments_creator_tenant FOREIGN KEY (nursery_id, created_by) REFERENCES users(nursery_id, id)
+  CONSTRAINT fk_salary_payments_creator FOREIGN KEY (created_by) REFERENCES users(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS salary_profile_history (
@@ -1303,10 +1285,7 @@ CREATE TABLE IF NOT EXISTS salary_profile_history (
     (worker_type = 'STAFF' AND staff_user_id IS NOT NULL AND labour_id IS NULL) OR
     (worker_type = 'LABOUR' AND staff_user_id IS NULL AND labour_id IS NOT NULL)
   ),
-  CONSTRAINT fk_salary_profile_history_nursery FOREIGN KEY (nursery_id) REFERENCES nurseries(id),
-  CONSTRAINT fk_salary_profile_history_staff FOREIGN KEY (nursery_id, staff_user_id) REFERENCES users(nursery_id, id),
-  CONSTRAINT fk_salary_profile_history_labour FOREIGN KEY (nursery_id, labour_id) REFERENCES labour(nursery_id, id),
-  CONSTRAINT fk_salary_profile_history_actor FOREIGN KEY (nursery_id, changed_by) REFERENCES users(nursery_id, id)
+  CONSTRAINT fk_salary_profile_history_nursery FOREIGN KEY (nursery_id) REFERENCES nurseries(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS attendance_periods (
@@ -1319,8 +1298,7 @@ CREATE TABLE IF NOT EXISTS attendance_periods (
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   UNIQUE KEY uq_attendance_period_nursery_month (nursery_id, period_month),
   CONSTRAINT chk_attendance_period_status CHECK (status IN ('OPEN', 'VERIFIED')),
-  CONSTRAINT fk_attendance_period_nursery FOREIGN KEY (nursery_id) REFERENCES nurseries(id),
-  CONSTRAINT fk_attendance_period_verifier FOREIGN KEY (nursery_id, verified_by) REFERENCES users(nursery_id, id)
+  CONSTRAINT fk_attendance_period_nursery FOREIGN KEY (nursery_id) REFERENCES nurseries(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS publisher_customers (

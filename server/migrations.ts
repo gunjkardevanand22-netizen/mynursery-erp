@@ -1255,37 +1255,6 @@ const MIGRATIONS: MigrationDef[] = [
         await addCheckConstraint(db, table, name, workerChecks);
       }
 
-      const foreignKeys: Array<[string, string, string, string, string]> = [
-        ['salary_profiles', 'fk_salary_profiles_staff_tenant', 'nursery_id, staff_user_id', 'users', 'nursery_id, id'],
-        ['salary_profiles', 'fk_salary_profiles_labour_tenant', 'nursery_id, labour_id', 'labour', 'nursery_id, id'],
-        ['attendance_logs', 'fk_attendance_staff_tenant', 'nursery_id, staff_user_id', 'users', 'nursery_id, id'],
-        ['attendance_logs', 'fk_attendance_labour_tenant', 'nursery_id, labour_id', 'labour', 'nursery_id, id'],
-        ['attendance_logs', 'fk_attendance_device_tenant', 'nursery_id, device_id', 'biometric_devices', 'nursery_id, id'],
-        ['attendance_logs', 'fk_attendance_creator_tenant', 'nursery_id, created_by', 'users', 'nursery_id, id'],
-        ['attendance_summary', 'fk_attendance_summary_staff_tenant', 'nursery_id, staff_user_id', 'users', 'nursery_id, id'],
-        ['attendance_summary', 'fk_attendance_summary_labour_tenant', 'nursery_id, labour_id', 'labour', 'nursery_id, id'],
-        ['salary_records', 'fk_salary_records_staff_tenant', 'nursery_id, staff_user_id', 'users', 'nursery_id, id'],
-        ['salary_records', 'fk_salary_records_labour_tenant', 'nursery_id, labour_id', 'labour', 'nursery_id, id'],
-        ['salary_records', 'fk_salary_records_creator_tenant', 'nursery_id, created_by', 'users', 'nursery_id, id'],
-        ['salary_payments', 'fk_salary_payments_record_tenant', 'nursery_id, salary_record_id', 'salary_records', 'nursery_id, id'],
-        ['salary_payments', 'fk_salary_payments_creator_tenant', 'nursery_id, created_by', 'users', 'nursery_id, id'],
-        ['biometric_devices', 'fk_biometric_devices_creator_tenant', 'nursery_id, created_by', 'users', 'nursery_id, id'],
-        ['biometric_device_mappings', 'fk_biometric_mapping_device_tenant', 'nursery_id, device_id', 'biometric_devices', 'nursery_id, id'],
-        ['biometric_device_mappings', 'fk_biometric_mapping_staff_tenant', 'nursery_id, staff_user_id', 'users', 'nursery_id, id'],
-        ['biometric_device_mappings', 'fk_biometric_mapping_labour_tenant', 'nursery_id, labour_id', 'labour', 'nursery_id, id'],
-        ['biometric_device_mappings', 'fk_biometric_mapping_creator_tenant', 'nursery_id, created_by', 'users', 'nursery_id, id'],
-        ['salary_profile_history', 'fk_salary_profile_history_staff', 'nursery_id, staff_user_id', 'users', 'nursery_id, id'],
-        ['salary_profile_history', 'fk_salary_profile_history_labour', 'nursery_id, labour_id', 'labour', 'nursery_id, id'],
-        ['salary_profile_history', 'fk_salary_profile_history_actor', 'nursery_id, changed_by', 'users', 'nursery_id, id'],
-        ['attendance_periods', 'fk_attendance_period_verifier', 'nursery_id, verified_by', 'users', 'nursery_id, id'],
-      ];
-      for (const [table, name, columns, parent, parentColumns] of foreignKeys) {
-        if (!(await hasForeignKey(table, name))) {
-          await db.exec(
-            `ALTER TABLE ${table} ADD CONSTRAINT ${name} FOREIGN KEY (${columns}) REFERENCES ${parent}(${parentColumns})`
-          );
-        }
-      }
     },
   },
   {
