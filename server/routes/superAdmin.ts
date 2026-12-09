@@ -1,6 +1,7 @@
 import type { Express, Response } from 'express';
 import { getDb, logAudit, runInTransaction, seedNurseryWorkspace } from '../db.ts';
 import { hashPassword, requireSuperAdmin, type AuthenticatedRequest } from '../auth.ts';
+import { hasValidPasswordLength } from '../passwordPolicy.ts';
 
 function text(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
@@ -63,8 +64,8 @@ export function registerSuperAdminRoutes(app: Express): void {
     const password = typeof body.password === 'string' ? body.password : '';
     const loginEmail = text(body.loginEmail || email).toLowerCase();
 
-    if (nurseryName.length < 2 || ownerName.length < 2 || !/^[a-z0-9._-]{3,255}$/.test(username) || password.length < 8) {
-      res.status(400).json({ error: 'Provide a nursery and owner name, a valid username, and a password of at least 8 characters.' });
+    if (nurseryName.length < 2 || ownerName.length < 2 || !/^[a-z0-9._-]{3,255}$/.test(username) || !hasValidPasswordLength(password)) {
+      res.status(400).json({ error: 'Provide a nursery and owner name, a valid username, and a password of at least 12 characters.' });
       return;
     }
 
@@ -114,7 +115,7 @@ export function registerSuperAdminRoutes(app: Express): void {
       ownerName.length < 2 ||
       !['active', 'inactive'].includes(status) ||
       (username && !/^[a-z0-9._-]{3,255}$/.test(username)) ||
-      (password && password.length < 8)
+      (password && !hasValidPasswordLength(password))
     ) {
       res.status(400).json({ error: 'Check the nursery details, status, username, and password.' });
       return;
@@ -199,8 +200,8 @@ export function registerSuperAdminRoutes(app: Express): void {
     const email = text(req.body?.email).toLowerCase();
     const mobile = text(req.body?.mobile);
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    if (name.length < 2 || !/^[a-z0-9._-]{3,255}$/.test(username) || password.length < 8) {
-      res.status(400).json({ error: 'Provide a name, valid username, and password of at least 8 characters.' });
+    if (name.length < 2 || !/^[a-z0-9._-]{3,255}$/.test(username) || !hasValidPasswordLength(password)) {
+      res.status(400).json({ error: 'Provide a name, valid username, and password of at least 12 characters.' });
       return;
     }
     try {

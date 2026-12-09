@@ -9,28 +9,22 @@ services:
     envVars:
       - key: NODE_ENV
         value: production
-      - key: DB_SSL
-        value: "true"
       - key: DB_HOST
         sync: false
       - key: DB_PORT
         value: "4000"
-      - key: DB_NAME
+      - key: DB_DATABASE
         sync: false
-      - key: DB_USER
+      - key: DB_USERNAME
         sync: false
       - key: DB_PASSWORD
         sync: false
+      - key: DB_SSL
+        value: "true"
       - key: DB_CONNECTION_LIMIT
         value: "5"
-      - key: CORS_ORIGINS
-        sync: false
-      - key: NURSERY_DESKTOP_MODE
-        value: "false"
-      - key: NURSERY_LICENSE_REQUIRED
-        value: "false"
       - key: SESSION_SECRET
-        sync: false
+        generateValue: true
       - key: SUPER_ADMIN_USERNAME
         sync: false
       - key: SUPER_ADMIN_PASSWORD
@@ -39,3 +33,13 @@ services:
         value: Super Admin
       - key: SUPER_ADMIN_EMAIL
         sync: false
+      - key: CORS_ORIGINS
+        value: ""
+      - key: TRUST_PROXY_HOPS
+        value: "1"
+      - key: NURSERY_DESKTOP_MODE
+        value: "false"
+      - key: NURSERY_LICENSE_REQUIRED
+        value: "false"
+      - key: NURSERY_CUSTOMER_ID
+        value: default

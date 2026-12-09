@@ -24,8 +24,18 @@ interface DashboardData {
     outstanding_farmer_payments: number;
     outstanding_supplier_payments: number;
     upcoming_harvest_reminders: number;
+    today_collections: number;
+    pending_bookings: number;
+    staff_present: number;
+    labour_present: number;
+    overdue_followups: number;
+    tasks_due_today: number;
   };
   salesTrend: Array<{ date: string; sales: number; count: number }>;
+  purchaseTrend: Array<{ date: string; amount: number; count: number }>;
+  expenseTrend: Array<{ date: string; amount: number; count: number }>;
+  collectionTrend: Array<{ date: string; amount: number; count: number }>;
+  productionTrend: Array<{ date: string; ready_quantity: number; seeds_used: number; count: number }>;
   recentPurchases: Array<{
     id: number;
     purchase_number: string;
@@ -64,6 +74,20 @@ interface DashboardData {
   };
 }
 
+interface OperationalTrendPoint {
+  date: string;
+  amount?: number;
+  ready_quantity?: number;
+}
+
+interface OperationalTrend {
+  title: string;
+  points: OperationalTrendPoint[];
+  value: (point: OperationalTrendPoint) => number;
+  color: string;
+  money: boolean;
+}
+
 export const DashboardPage: React.FC<{
   lang: Lang;
   onNavigate: (section: string, sub?: string) => void;
@@ -99,6 +123,14 @@ export const DashboardPage: React.FC<{
 
   const k = data?.kpis;
   const maxTrend = Math.max(1, ...(data?.salesTrend.map((d) => d.sales) ?? [1]));
+  const salesChartHeight = 140;
+  const operationalChartHeight = 76;
+  const operationalTrends: OperationalTrend[] = [
+    { title: lang === 'mr' ? 'खरेदी कल' : 'Purchase trend', points: data?.purchaseTrend ?? [], value: (point) => Number(point.amount ?? 0), color: 'bg-blue-600', money: true },
+    { title: lang === 'mr' ? 'खर्च कल' : 'Expense trend', points: data?.expenseTrend ?? [], value: (point) => Number(point.amount ?? 0), color: 'bg-rose-600', money: true },
+    { title: lang === 'mr' ? 'वसुली कल' : 'Collection trend', points: data?.collectionTrend ?? [], value: (point) => Number(point.amount ?? 0), color: 'bg-amber-500', money: true },
+    { title: lang === 'mr' ? 'उत्पादन कल' : 'Production trend', points: data?.productionTrend ?? [], value: (point) => Number(point.ready_quantity ?? 0), color: 'bg-emerald-600', money: false },
+  ];
 
   const rangeButtons: Array<[string, string]> = [
     ['today', tr('today', lang)],
@@ -209,6 +241,12 @@ export const DashboardPage: React.FC<{
               { label: tr('monthlyPurchases', lang), val: formatINR(k?.monthly_purchases), nav: ['purchase', 'purchase_history'] },
               { label: tr('customerOutstanding', lang), val: formatINR(k?.outstanding_farmer_payments), nav: ['sales', 'outstanding'], warn: (k?.outstanding_farmer_payments ?? 0) > 0 },
               { label: tr('supplierOutstanding', lang), val: formatINR(k?.outstanding_supplier_payments), nav: ['purchase', 'supplier_ledger'] },
+              { label: lang === 'mr' ? 'आजची वसुली' : "Today's collections", val: formatINR(k?.today_collections), nav: ['sales', 'payments'] },
+              { label: lang === 'mr' ? 'प्रलंबित बुकिंग' : 'Pending bookings', val: formatNumber(k?.pending_bookings, 0), nav: ['sales', 'bookings'], warn: (k?.pending_bookings ?? 0) > 0 },
+              { label: lang === 'mr' ? 'आजचे कर्मचारी' : 'Staff present', val: formatNumber(k?.staff_present, 0), nav: ['labour', 'attendance'] },
+              { label: lang === 'mr' ? 'आजचे मजूर' : 'Labour present', val: formatNumber(k?.labour_present, 0), nav: ['labour', 'attendance'] },
+              { label: lang === 'mr' ? 'थकित पाठपुरावा' : 'Overdue follow-ups', val: formatNumber(k?.overdue_followups, 0), nav: ['harvest', 'overdue'], alert: (k?.overdue_followups ?? 0) > 0 },
+              { label: lang === 'mr' ? 'आजची कामे' : 'Tasks due today', val: formatNumber(k?.tasks_due_today, 0), nav: ['tasks', 'today'], warn: (k?.tasks_due_today ?? 0) > 0 },
               { label: tr('totalStockValue', lang), val: formatINR(k?.total_stock_value), nav: ['stock', 'all_stock'] },
               { label: tr('readyPlants', lang), val: formatNumber(k?.total_ready_plants, 0), sub: `${tr('purchasedPlants', lang)}: ${formatNumber(k?.purchased_plants, 0)} · ${tr('producedPlants', lang)}: ${formatNumber(k?.nursery_produced_plants, 0)}`, nav: ['stock', 'plants'] },
               { label: tr('seedsStock', lang), val: formatNumber(k?.total_seeds_stock, 1), nav: ['stock', 'seeds'] },
@@ -260,16 +298,18 @@ export const DashboardPage: React.FC<{
               {data && data.salesTrend.length > 0 ? (
                 <div className="h-52 flex items-end gap-2 pt-4 border-b border-slate-200 pb-2 overflow-x-auto">
                   {data.salesTrend.map((pt) => {
-                    const pct = Math.max(6, Math.round((pt.sales / maxTrend) * 100));
+                    const height = Math.max(6, Math.round((pt.sales / maxTrend) * salesChartHeight));
                     return (
-                      <div key={pt.date} className="flex-1 min-w-[36px] flex flex-col items-center gap-1.5 group">
-                        <div className="text-[10px] font-mono tabular-nums text-slate-600 opacity-0 group-hover:opacity-100 transition-opacity">
+                      <div key={pt.date} className="relative h-full flex-1 min-w-[36px] flex flex-col items-center justify-end gap-1.5 group">
+                        <div className="absolute top-0 text-[10px] font-mono tabular-nums text-slate-600 opacity-0 group-hover:opacity-100 transition-opacity">
                           ₹{Math.round(pt.sales)}
                         </div>
                         <div
                           className="w-full max-w-[32px] bg-green-700/85 hover:bg-green-700 rounded-t transition-all"
-                          style={{ height: `${pct}%` }}
+                          style={{ height: `${height}px` }}
                           title={`${formatDate(pt.date)}: ${formatINR(pt.sales)} (${pt.count})`}
+                          role="img"
+                          aria-label={`${formatDate(pt.date)} sales ${formatINR(pt.sales)}, ${pt.count} invoices`}
                         />
                         <div className="text-[10px] font-mono text-slate-500">{pt.date.slice(5)}</div>
                       </div>
@@ -347,6 +387,25 @@ export const DashboardPage: React.FC<{
                 </span>
               </div>
             </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            {operationalTrends.map((trend) => {
+              const maxValue = Math.max(1, ...trend.points.map((point) => trend.value(point)));
+              return <section key={trend.title} className="rounded-xl border border-slate-200 bg-white p-4">
+                <h2 className="text-sm font-semibold text-slate-900">{trend.title}</h2>
+                {trend.points.length > 0 ? <div className="mt-3 flex h-28 items-end gap-1.5 overflow-x-auto border-b border-slate-200 pb-1">
+                  {trend.points.map((point) => {
+                    const value = trend.value(point);
+                    const height = Math.max(5, Math.round(value / maxValue * operationalChartHeight));
+                    return <div key={point.date} className="group h-full flex min-w-7 flex-1 flex-col items-center justify-end gap-1" title={`${formatDate(point.date)}: ${trend.money ? formatINR(value) : formatNumber(value, 0)}`}>
+                      <div className={`w-full max-w-7 rounded-t ${trend.color}`} style={{ height: `${height}px` }} role="img" aria-label={`${trend.title}, ${formatDate(point.date)}: ${trend.money ? formatINR(value) : formatNumber(value, 0)}`} />
+                      <span className="text-[9px] text-slate-500">{point.date.slice(5)}</span>
+                    </div>;
+                  })}
+                </div> : <p className="mt-3 flex h-28 items-center justify-center rounded-lg border border-dashed border-slate-200 text-xs text-slate-500">{tr('noData', lang)}</p>}
+              </section>;
+            })}
           </div>
 
           {/* Bottom Row: Follow-ups, Stock Alerts, Production & Recent Purchases */}

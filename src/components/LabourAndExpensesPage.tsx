@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { Plus, CreditCard } from 'lucide-react';
-import { apiFetch, exportToCsv, formatDate, formatINR, todayISO } from '../lib/api.ts';
+import { Plus, CreditCard, Pencil } from 'lucide-react';
+import { apiFetch, createIdempotencyKey, exportToCsv, formatDate, formatINR, todayISO } from '../lib/api.ts';
 import { tr, type Lang } from '../i18n/translations.ts';
 
 interface Worker {
@@ -9,11 +9,14 @@ interface Worker {
   name: string;
   mobile: string;
   work_type: string;
-  daily_wage: number;
-  hourly_rate: number;
-  total_earned: number;
-  total_paid: number;
-  total_pending: number;
+  address?: string;
+  joining_date?: string;
+  status?: 'ACTIVE' | 'INACTIVE';
+  daily_wage?: number;
+  hourly_rate?: number;
+  total_earned?: number;
+  total_paid?: number;
+  total_pending?: number;
 }
 
 interface LabourEntry {
@@ -45,6 +48,13 @@ interface ExpenseRow {
   is_direct_batch_cost: number;
 }
 
+interface LabourPaymentAttempt {
+  key: string;
+  amount: number;
+  payment_mode: string;
+  payment_date: string;
+}
+
 const WORK_CATEGORIES = [
   'Seed Sowing',
   'Tray Filling',
@@ -60,10 +70,11 @@ const WORK_CATEGORIES = [
 export const LabourAndExpensesPage: React.FC<{
   mode: 'labour' | 'expenses';
   lang: Lang;
+  isAdmin: boolean;
   subView: string;
   onSubViewChange: (sub: string) => void;
   notify: (type: 'success' | 'error', text: string) => void;
-}> = ({ mode, lang, subView, onSubViewChange, notify }) => {
+}> = ({ mode, lang, isAdmin, subView, onSubViewChange, notify }) => {
   const [workers, setWorkers] = useState<Worker[]>([]);
   const [entries, setEntries] = useState<LabourEntry[]>([]);
   const [labourPayments, setLabourPayments] = useState<Array<Record<string, unknown>>>([]);
@@ -80,7 +91,9 @@ export const LabourAndExpensesPage: React.FC<{
     daily_wage: 400,
     hourly_rate: 50,
     joining_date: todayISO(),
+    status: 'ACTIVE' as 'ACTIVE' | 'INACTIVE',
   });
+  const [editingWorkerId, setEditingWorkerId] = useState<number | null>(null);
 
   const [entryForm, setEntryForm] = useState({
     work_date: todayISO(),
@@ -100,6 +113,7 @@ export const LabourAndExpensesPage: React.FC<{
   const [payModalWorker, setPayModalWorker] = useState<Worker | null>(null);
   const [payAmount, setPayAmount] = useState(0);
   const [payMode, setPayMode] = useState('Cash');
+  const [labourPaymentAttempts, setLabourPaymentAttempts] = useState<Record<number, LabourPaymentAttempt>>({});
 
   const [expForm, setExpForm] = useState({
     expense_date: todayISO(),
@@ -120,14 +134,19 @@ export const LabourAndExpensesPage: React.FC<{
       setProdBatches(pbRes.batches);
 
       if (mode === 'labour') {
-        const [wRes, eRes, pRes] = await Promise.all([
-          apiFetch<{ labour: Worker[] }>('/api/labour'),
-          apiFetch<{ entries: LabourEntry[] }>('/api/labour/entries'),
-          apiFetch<{ payments: Array<Record<string, unknown>> }>('/api/labour/payments'),
-        ]);
+        const wRes = await apiFetch<{ labour: Worker[] }>('/api/labour');
         setWorkers(wRes.labour);
-        setEntries(eRes.entries);
-        setLabourPayments(pRes.payments);
+        if (isAdmin) {
+          const [eRes, pRes] = await Promise.all([
+            apiFetch<{ entries: LabourEntry[] }>('/api/labour/entries'),
+            apiFetch<{ payments: Array<Record<string, unknown>> }>('/api/labour/payments'),
+          ]);
+          setEntries(eRes.entries);
+          setLabourPayments(pRes.payments);
+        } else {
+          setEntries([]);
+          setLabourPayments([]);
+        }
       } else {
         const [cRes, exRes] = await Promise.all([
           apiFetch<{ categories: Array<{ id: number; name: string; name_mr: string }> }>('/api/expense-categories'),
@@ -146,15 +165,21 @@ export const LabourAndExpensesPage: React.FC<{
 
   useEffect(() => {
     loadAll();
-  }, [mode, subView]);
+  }, [mode, subView, isAdmin]);
 
   const handleSaveWorker = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      await apiFetch('/api/labour', { method: 'POST', body: JSON.stringify(workerForm) });
-      notify('success', lang === 'mr' ? 'मजूर नोंद जतन केली.' : 'Worker added.');
+      await apiFetch(editingWorkerId ? `/api/labour/${editingWorkerId}` : '/api/labour', {
+        method: editingWorkerId ? 'PUT' : 'POST',
+        body: JSON.stringify(workerForm),
+      });
+      notify('success', editingWorkerId
+        ? (lang === 'mr' ? 'मजूर माहिती अद्ययावत केली.' : 'Worker details updated.')
+        : (lang === 'mr' ? 'मजूर नोंद जतन केली.' : 'Worker added.'));
       setShowWorkerModal(false);
-      setWorkerForm({ name: '', mobile: '', address: '', work_type: 'General Nursery Work', daily_wage: 400, hourly_rate: 50, joining_date: todayISO() });
+      setEditingWorkerId(null);
+      setWorkerForm({ name: '', mobile: '', address: '', work_type: 'General Nursery Work', daily_wage: 400, hourly_rate: 50, joining_date: todayISO(), status: 'ACTIVE' });
       loadAll();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed');
@@ -182,12 +207,30 @@ export const LabourAndExpensesPage: React.FC<{
   const handlePayWorker = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!payModalWorker) return;
+    const attempt = labourPaymentAttempts[payModalWorker.id] ?? {
+      key: createIdempotencyKey(),
+      amount: payAmount,
+      payment_mode: payMode,
+      payment_date: todayISO(),
+    };
+    setLabourPaymentAttempts((current) => ({ ...current, [payModalWorker.id]: attempt }));
     try {
       const res = await apiFetch<{ payment_code: string }>('/api/labour/payments', {
         method: 'POST',
-        body: JSON.stringify({ labour_id: payModalWorker.id, amount: payAmount, payment_mode: payMode }),
+        body: JSON.stringify({
+          labour_id: payModalWorker.id,
+          amount: attempt.amount,
+          payment_mode: attempt.payment_mode,
+          payment_date: attempt.payment_date,
+          idempotency_key: attempt.key,
+        }),
       });
       notify('success', `Paid ${res.payment_code}`);
+      setLabourPaymentAttempts((current) => {
+        const next = { ...current };
+        delete next[payModalWorker.id];
+        return next;
+      });
       setPayModalWorker(null);
       loadAll();
     } catch (err) {
@@ -224,11 +267,15 @@ export const LabourAndExpensesPage: React.FC<{
   };
 
   if (mode === 'labour') {
-    const tabs: Array<[string, string]> = [
+    if (!isAdmin && subView !== 'labour_list') {
+      return <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-600">This labour management view is available to nursery administrators.</div>;
+    }
+    const allTabs: Array<[string, string]> = [
       ['labour_list', tr('navLabourList', lang)],
       ['labour_entry', tr('navDailyLabour', lang)],
       ['labour_payments', tr('navLabourPayments', lang)],
     ];
+    const tabs = allTabs.filter(([key]) => isAdmin || key === 'labour_list');
 
     return (
       <div className="space-y-5">
@@ -241,14 +288,18 @@ export const LabourAndExpensesPage: React.FC<{
                 : 'Daily worker attendance, production batch labour costing, and wage payments.'}
             </p>
           </div>
-          <button
+          {isAdmin && <button
             type="button"
-            onClick={() => setShowWorkerModal(true)}
+            onClick={() => {
+              setEditingWorkerId(null);
+              setWorkerForm({ name: '', mobile: '', address: '', work_type: 'General Nursery Work', daily_wage: 400, hourly_rate: 50, joining_date: todayISO(), status: 'ACTIVE' });
+              setShowWorkerModal(true);
+            }}
             className="inline-flex items-center gap-1.5 rounded-lg bg-green-700 px-3.5 py-2 text-xs font-semibold text-white min-h-[40px]"
           >
             <Plus className="w-4 h-4" />
             <span>{lang === 'mr' ? 'नवीन मजूर' : 'Add Worker'}</span>
-          </button>
+          </button>}
         </div>
 
         <div className="flex items-center gap-1 overflow-x-auto pb-1 border-b border-slate-200">
@@ -398,17 +449,17 @@ export const LabourAndExpensesPage: React.FC<{
                       <th className="py-2.5 px-3 font-semibold">Worker</th>
                       <th className="py-2.5 px-3 font-semibold">{tr('mobile', lang)}</th>
                       <th className="py-2.5 px-3 font-semibold">Work Type</th>
-                      <th className="py-2.5 px-3 font-semibold text-right">Daily Wage</th>
+                      {isAdmin && <><th className="py-2.5 px-3 font-semibold text-right">Daily Wage</th>
                       <th className="py-2.5 px-3 font-semibold text-right">Earned</th>
                       <th className="py-2.5 px-3 font-semibold text-right">{tr('paid', lang)}</th>
                       <th className="py-2.5 px-3 font-semibold text-right">{tr('pending', lang)}</th>
-                      <th className="py-2.5 px-3 font-semibold text-right">{tr('actions', lang)}</th>
+                      <th className="py-2.5 px-3 font-semibold text-right">{tr('actions', lang)}</th></>}
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {workers.length === 0 ? (
                       <tr>
-                        <td colSpan={8} className="py-8 text-center text-slate-500">
+                        <td colSpan={isAdmin ? 8 : 3} className="py-8 text-center text-slate-500">
                           {tr('noData', lang)}
                         </td>
                       </tr>
@@ -417,20 +468,45 @@ export const LabourAndExpensesPage: React.FC<{
                         <tr key={w.id}>
                           <td className="py-2.5 px-3 font-medium text-slate-900">
                             {w.name} <span className="font-mono text-xs text-slate-400">{w.labour_code}</span>
+                            {isAdmin && w.status && <span className={`ml-2 rounded-full px-2 py-0.5 text-[10px] ${w.status === 'ACTIVE' ? 'bg-green-50 text-green-700' : 'bg-slate-100 text-slate-600'}`}>{w.status}</span>}
                           </td>
                           <td className="py-2.5 px-3 font-mono text-xs">{w.mobile}</td>
                           <td className="py-2.5 px-3 text-xs text-slate-600">{w.work_type}</td>
+                          {isAdmin && <>
                           <td className="py-2.5 px-3 text-right font-mono">{formatINR(w.daily_wage)}</td>
                           <td className="py-2.5 px-3 text-right font-mono">{formatINR(w.total_earned)}</td>
                           <td className="py-2.5 px-3 text-right font-mono text-green-700">{formatINR(w.total_paid)}</td>
                           <td className="py-2.5 px-3 text-right font-mono font-semibold text-amber-700">{formatINR(w.total_pending)}</td>
                           <td className="py-2.5 px-3 text-right">
-                            {w.total_pending > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingWorkerId(w.id);
+                                setWorkerForm({
+                                  name: w.name,
+                                  mobile: w.mobile,
+                                  address: w.address ?? '',
+                                  work_type: w.work_type,
+                                  daily_wage: w.daily_wage ?? 0,
+                                  hourly_rate: w.hourly_rate ?? 0,
+                                  joining_date: w.joining_date ?? todayISO(),
+                                  status: w.status ?? 'ACTIVE',
+                                });
+                                setShowWorkerModal(true);
+                              }}
+                              className="mr-3 inline-flex items-center gap-1 text-xs font-semibold text-slate-700 hover:underline"
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                              <span>{lang === 'mr' ? 'संपादित' : 'Edit'}</span>
+                            </button>
+                            {(w.total_pending ?? 0) > 0 && (
                               <button
                                 type="button"
                                 onClick={() => {
                                   setPayModalWorker(w);
-                                  setPayAmount(w.total_pending);
+                                  const attempt = labourPaymentAttempts[w.id];
+                                  setPayAmount(attempt?.amount ?? w.total_pending ?? 0);
+                                  setPayMode(attempt?.payment_mode ?? 'Cash');
                                 }}
                                 className="inline-flex items-center gap-1 text-xs font-semibold text-green-700 hover:underline"
                               >
@@ -439,6 +515,7 @@ export const LabourAndExpensesPage: React.FC<{
                               </button>
                             )}
                           </td>
+                          </>}
                         </tr>
                       ))
                     )}
@@ -447,7 +524,7 @@ export const LabourAndExpensesPage: React.FC<{
               </div>
             </div>
 
-            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            {isAdmin && <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
               <div className="px-4 py-3 border-b border-slate-200 text-xs font-bold text-slate-700">Recent Daily Labour Entries</div>
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs">
@@ -476,6 +553,7 @@ export const LabourAndExpensesPage: React.FC<{
                 </table>
               </div>
             </div>
+            }
           </div>
         )}
 
@@ -514,38 +592,41 @@ export const LabourAndExpensesPage: React.FC<{
           </div>
         )}
 
-        {showWorkerModal && (
+        {isAdmin && showWorkerModal && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
             <form onSubmit={handleSaveWorker} className="w-full max-w-md rounded-xl bg-white border border-slate-200 p-5 shadow-xl space-y-3">
-              <h2 className="text-base font-bold text-slate-900">{lang === 'mr' ? 'नवीन मजूर नोंद' : 'Add Worker'}</h2>
+              <h2 className="text-base font-bold text-slate-900">{editingWorkerId ? (lang === 'mr' ? 'मजूर माहिती संपादित करा' : 'Edit Worker') : (lang === 'mr' ? 'नवीन मजूर नोंद' : 'Add Worker')}</h2>
               <input type="text" required placeholder="Full Name *" value={workerForm.name} onChange={(e) => setWorkerForm({ ...workerForm, name: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
               <input type="tel" required placeholder="Mobile Number *" value={workerForm.mobile} onChange={(e) => setWorkerForm({ ...workerForm, mobile: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
               <input type="text" placeholder="Work Type" value={workerForm.work_type} onChange={(e) => setWorkerForm({ ...workerForm, work_type: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+              <input type="text" maxLength={2000} placeholder="Address" value={workerForm.address} onChange={(e) => setWorkerForm({ ...workerForm, address: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
               <div className="grid grid-cols-2 gap-3">
-                <div>
+                {!editingWorkerId && <div>
                   <label className="block text-xs text-slate-600 mb-1">Daily Wage (₹)</label>
                   <input type="number" min="0" value={workerForm.daily_wage} onChange={(e) => setWorkerForm({ ...workerForm, daily_wage: Number(e.target.value) })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono" />
-                </div>
+                </div>}
                 <div>
                   <label className="block text-xs text-slate-600 mb-1">Joining Date</label>
                   <input type="date" value={workerForm.joining_date} onChange={(e) => setWorkerForm({ ...workerForm, joining_date: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
                 </div>
               </div>
+              {editingWorkerId && <label className="block text-xs text-slate-600">{lang === 'mr' ? 'स्थिती' : 'Status'}<select value={workerForm.status} onChange={(e) => setWorkerForm({ ...workerForm, status: e.target.value as 'ACTIVE' | 'INACTIVE' })} className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"><option value="ACTIVE">Active</option><option value="INACTIVE">Inactive</option></select></label>}
+              {editingWorkerId && <p className="text-xs text-slate-500">{lang === 'mr' ? 'पगार आणि ओव्हरटाइम दर HR पगार टॅबमधून व्यवस्थापित करा.' : 'Manage wage and overtime rates in the HR Payroll tab.'}</p>}
               <div className="flex justify-end gap-2 pt-2">
-                <button type="button" onClick={() => setShowWorkerModal(false)} className="rounded-lg border border-slate-300 px-4 py-2 text-sm">{tr('cancel', lang)}</button>
+                <button type="button" onClick={() => { setShowWorkerModal(false); setEditingWorkerId(null); }} className="rounded-lg border border-slate-300 px-4 py-2 text-sm">{tr('cancel', lang)}</button>
                 <button type="submit" className="rounded-lg bg-green-700 px-4 py-2 text-sm font-semibold text-white">{tr('save', lang)}</button>
               </div>
             </form>
           </div>
         )}
 
-        {payModalWorker && (
+        {isAdmin && payModalWorker && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
             <form onSubmit={handlePayWorker} className="w-full max-w-sm rounded-xl bg-white border border-slate-200 p-5 shadow-xl space-y-3">
               <h2 className="text-base font-bold text-slate-900">Pay {payModalWorker.name}</h2>
               <p className="text-xs text-slate-600">Pending: {formatINR(payModalWorker.total_pending)}</p>
-              <input type="number" step="0.01" min="1" required value={payAmount} onChange={(e) => setPayAmount(Number(e.target.value))} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono" />
-              <select value={payMode} onChange={(e) => setPayMode(e.target.value)} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white">
+              <input type="number" step="0.01" min="1" required disabled={Boolean(labourPaymentAttempts[payModalWorker.id])} value={payAmount} onChange={(e) => setPayAmount(Number(e.target.value))} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono" />
+              <select disabled={Boolean(labourPaymentAttempts[payModalWorker.id])} value={payMode} onChange={(e) => setPayMode(e.target.value)} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white">
                 <option value="Cash">Cash</option>
                 <option value="UPI">UPI</option>
                 <option value="Bank Transfer">Bank Transfer</option>

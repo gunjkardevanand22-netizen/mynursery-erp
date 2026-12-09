@@ -1,6 +1,10 @@
 import type { Express, Response } from 'express';
 import { getDb, logAudit, nextCode, runInTransaction, todayISO } from '../db.ts';
 import { requireNurseryAdmin, requireTenantAuth, type AuthenticatedRequest } from '../auth.ts';
+import { convertUnitQuantity, getUnitFactor } from '../unitConversion.ts';
+import { consumeSeedPackets } from '../seedPacketsDomain.ts';
+import { assertSaleableQuantityWithinHealthyStock, calculateProductionProgress } from '../productionDomain.ts';
+import { isValidIdempotencyKey, isValidPaymentAmount } from '../paymentDomain.ts';
 
 function toNum(v: unknown, fallback = 0): number {
   const n = Number(v);
@@ -130,18 +134,20 @@ export function registerProductionAndLabourRoutes(app: Express): void {
     const b = req.body ?? {};
     const sowingDate = toStr(b.sowing_date) || todayISO();
     const seedBatchId = toNum(b.seed_batch_id);
-    const seedQtyUsed = toNum(b.seed_qty_used);
     const targetProductId = toNum(b.target_product_id);
     const cropName = toStr(b.crop_name);
     const variety = toStr(b.variety);
     const trayBatchId = toNum(b.tray_batch_id);
     const trayCount = Math.max(0, toNum(b.tray_count));
     const seedsPerTray = Math.max(0, toNum(b.seeds_per_tray));
-    const totalSeedsUsed = Math.max(0, toNum(b.total_seeds_used, trayCount * seedsPerTray));
+    const totalSeedsUsed = trayCount * seedsPerTray;
     const extraMaterials = Array.isArray(b.materials) ? b.materials : [];
 
-    if (!seedBatchId || seedQtyUsed <= 0 || !targetProductId || !cropName) {
-      res.status(400).json({ error: 'Seed batch, positive seed quantity, crop name, and target plant/seedling product are required.' });
+    if (!seedBatchId || !targetProductId || !cropName
+      || !Number.isSafeInteger(trayCount) || trayCount <= 0
+      || !Number.isSafeInteger(seedsPerTray) || seedsPerTray <= 0
+      || !Number.isSafeInteger(totalSeedsUsed) || totalSeedsUsed <= 0) {
+      res.status(400).json({ error: 'Select a packet-based seed batch, target product, crop, and positive whole tray and seed counts.' });
       return;
     }
 
@@ -149,14 +155,43 @@ export function registerProductionAndLabourRoutes(app: Express): void {
       const created = await runInTransaction(async (db) => {
         const seedBatch = await db
           .prepare(
-            `SELECT ib.*, p.name AS product_name, p.unit FROM inventory_batches ib JOIN products p ON p.id = ib.product_id AND p.nursery_id = ib.nursery_id WHERE ib.id = ? AND ib.nursery_id = ?`
+            `SELECT ib.*, p.name AS product_name, p.unit, l.id AS seed_packet_lot_id,
+              l.packet_weight_g, l.seeds_per_packet
+             FROM inventory_batches ib
+             JOIN products p ON p.id = ib.product_id AND p.nursery_id = ib.nursery_id
+             JOIN seed_packet_lots l ON l.inventory_batch_id = ib.id AND l.nursery_id = ib.nursery_id
+             WHERE ib.id = ? AND ib.nursery_id = ? FOR UPDATE`
           )
           .get(seedBatchId, nurseryId(req)) as
-          | { id: number; product_id: number; available_qty: number; unit: string; unit_cost: number; source: string; product_name: string }
+          | {
+              id: number;
+              product_id: number;
+              available_qty: number;
+              unit: string;
+              unit_cost: number;
+              source: string;
+              product_name: string;
+              expiry_date: string;
+              seed_packet_lot_id: number;
+              packet_weight_g: number;
+              seeds_per_packet: number;
+            }
           | undefined;
-        if (!seedBatch) throw new Error('Selected seed stock batch not found.');
+        if (!seedBatch) throw new Error('Selected seed stock batch has no packet configuration. Configure and purchase seed packets first.');
+        if (seedBatch.unit.trim().toLowerCase() !== 'gram') {
+          throw new Error('Packet-based seed stock must use Gram as its inventory unit.');
+        }
+        if (seedBatch.expiry_date && seedBatch.expiry_date < sowingDate) {
+          throw new Error('Expired seed packets cannot be used for sowing.');
+        }
+        const seedConsumption = consumeSeedPackets({
+          availableWeightGrams: Number(seedBatch.available_qty),
+          packetWeightGrams: Number(seedBatch.packet_weight_g),
+          seedsPerPacket: Number(seedBatch.seeds_per_packet),
+        }, totalSeedsUsed);
+        const seedQtyUsed = seedConsumption.weightConsumedGrams;
         if (seedQtyUsed > seedBatch.available_qty) {
-          throw new Error(`Insufficient seed stock in batch. Available: ${seedBatch.available_qty} ${seedBatch.unit}`);
+          throw new Error(`Insufficient seed stock. Available: ${Math.floor(seedBatch.available_qty / seedBatch.packet_weight_g * seedBatch.seeds_per_packet)} seeds.`);
         }
         const targetProduct = await db
           .prepare('SELECT id FROM products WHERE id = ? AND nursery_id = ?')
@@ -215,7 +250,7 @@ export function registerProductionAndLabourRoutes(app: Express): void {
 
         // 1. Deduct Seed Stock
         const seedCost = Number((seedQtyUsed * seedBatch.unit_cost).toFixed(2));
-        const newSeedAvail = Number((seedBatch.available_qty - seedQtyUsed).toFixed(4));
+        const newSeedAvail = seedConsumption.remainingWeightGrams;
         await db.prepare('UPDATE inventory_batches SET available_qty = ?, status = ? WHERE id = ? AND nursery_id = ?').run(
           newSeedAvail,
           newSeedAvail <= 0 ? 'DEPLETED' : 'ACTIVE',
@@ -223,9 +258,27 @@ export function registerProductionAndLabourRoutes(app: Express): void {
           nurseryId(req)
         );
         await db.prepare(
-          `INSERT INTO production_inputs (production_batch_id, product_id, inventory_batch_id, quantity_used, unit, unit_cost, total_cost, is_reusable, tray_status, notes, nursery_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'CONSUMED', 'Sowing seed consumption', ?)`
-        ).run(prodBatchId, seedBatch.product_id, seedBatchId, seedQtyUsed, seedBatch.unit, seedBatch.unit_cost, seedCost, nurseryId(req));
+          `INSERT INTO production_inputs
+           (production_batch_id, product_id, inventory_batch_id, quantity_used, unit, entered_quantity, entered_unit, unit_cost, total_cost, is_reusable, tray_status, notes, nursery_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'CONSUMED', 'Sowing seed consumption', ?)`
+        ).run(
+          prodBatchId, seedBatch.product_id, seedBatchId, seedQtyUsed, seedBatch.unit,
+          totalSeedsUsed, 'Seeds', seedBatch.unit_cost, seedCost, nurseryId(req)
+        );
+        await db.prepare(
+          `INSERT INTO seed_packet_transactions
+            (nursery_id, seed_packet_lot_id, transaction_type, seed_count, weight_g,
+             reference_type, reference_id, notes, created_by)
+           VALUES (?, ?, 'SOWING', ?, ?, 'production_batch', ?, ?, ?)`
+        ).run(
+          nurseryId(req),
+          seedBatch.seed_packet_lot_id,
+          totalSeedsUsed,
+          seedQtyUsed,
+          prodBatchId,
+          `Sowing batch ${batchCode}`,
+          req.user!.id
+        );
 
         await db.prepare(
           `INSERT INTO stock_transactions (tx_code, tx_date, product_id, inventory_batch_id, source, tx_type, quantity, unit, unit_cost, reference_type, reference_id, user_id, notes, nursery_id)
@@ -241,7 +294,7 @@ export function registerProductionAndLabourRoutes(app: Express): void {
           seedBatch.unit_cost,
           prodBatchId,
           (req.user?.id || null),
-          `Sowing batch ${batchCode}`,
+          `Sowing batch ${batchCode}: ${totalSeedsUsed} seeds consumed (${seedQtyUsed} g)`,
           nurseryId(req)
         );
 
@@ -330,14 +383,18 @@ export function registerProductionAndLabourRoutes(app: Express): void {
         // 3. Deduct Growing Materials / Fertilizers / Other Inputs
         for (const mat of extraMaterials) {
           const mBatchId = toNum(mat.inventory_batch_id);
-          const mQty = toNum(mat.quantity_used);
-          if (!mBatchId || mQty <= 0) continue;
+          const enteredMaterialQty = toNum(mat.quantity_used);
+          if (!mBatchId || enteredMaterialQty <= 0) continue;
           const mBatch = await db
             .prepare('SELECT ib.*, p.name AS product_name FROM inventory_batches ib JOIN products p ON p.id = ib.product_id AND p.nursery_id = ib.nursery_id WHERE ib.id = ? AND ib.nursery_id = ?')
             .get(mBatchId, nurseryId(req)) as
             | { id: number; product_id: number; available_qty: number; unit: string; unit_cost: number; source: string; product_name: string }
             | undefined;
           if (!mBatch) throw new Error('Material batch not found.');
+          const enteredMaterialUnit = toStr(mat.unit) || mBatch.unit;
+          const materialFactor = await getUnitFactor(db, nurseryId(req), enteredMaterialUnit, mBatch.unit);
+          const mQty = convertUnitQuantity(enteredMaterialQty, materialFactor);
+          if (mQty <= 0) throw new Error('Converted material quantity must be greater than zero.');
           if (mQty > mBatch.available_qty) {
             throw new Error(`Insufficient stock for ${mBatch.product_name}. Available: ${mBatch.available_qty} ${mBatch.unit}`);
           }
@@ -350,9 +407,13 @@ export function registerProductionAndLabourRoutes(app: Express): void {
             nurseryId(req)
           );
           await db.prepare(
-            `INSERT INTO production_inputs (production_batch_id, product_id, inventory_batch_id, quantity_used, unit, unit_cost, total_cost, is_reusable, tray_status, notes, nursery_id)
-             VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'CONSUMED', ?, ?)`
-          ).run(prodBatchId, mBatch.product_id, mBatchId, mQty, mBatch.unit, mBatch.unit_cost, mCost, toStr(mat.notes), nurseryId(req));
+            `INSERT INTO production_inputs
+             (production_batch_id, product_id, inventory_batch_id, quantity_used, unit, entered_quantity, entered_unit, unit_cost, total_cost, is_reusable, tray_status, notes, nursery_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'CONSUMED', ?, ?)`
+          ).run(
+            prodBatchId, mBatch.product_id, mBatchId, mQty, mBatch.unit,
+            enteredMaterialQty, enteredMaterialUnit, mBatch.unit_cost, mCost, toStr(mat.notes), nurseryId(req)
+          );
 
           await db.prepare(
             `INSERT INTO stock_transactions (tx_code, tx_date, product_id, inventory_batch_id, source, tx_type, quantity, unit, unit_cost, reference_type, reference_id, user_id, notes, nursery_id)
@@ -392,10 +453,11 @@ export function registerProductionAndLabourRoutes(app: Express): void {
   app.post('/api/production/batches/:id/consume', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const batchId = toNum(req.params.id);
     const invBatchId = toNum(req.body?.inventory_batch_id);
-    const qty = toNum(req.body?.quantity_used);
+    const enteredQty = toNum(req.body?.quantity_used);
+    const enteredUnit = toStr(req.body?.unit);
     const txDate = toStr(req.body?.date) || todayISO();
     const notes = toStr(req.body?.notes);
-    if (!batchId || !invBatchId || qty <= 0) {
+    if (!batchId || !invBatchId || enteredQty <= 0) {
       res.status(400).json({ error: 'Inventory batch and positive quantity are required.' });
       return;
     }
@@ -411,6 +473,10 @@ export function registerProductionAndLabourRoutes(app: Express): void {
           | { id: number; product_id: number; available_qty: number; in_use_qty: number; unit: string; unit_cost: number; source: string; is_reusable: number; product_name: string }
           | undefined;
         if (!pb || !ib) throw new Error('Production batch or inventory batch not found.');
+        const quantityUnit = enteredUnit || ib.unit;
+        const conversionFactor = await getUnitFactor(db, nurseryId(req), quantityUnit, ib.unit);
+        const qty = convertUnitQuantity(enteredQty, conversionFactor);
+        if (qty <= 0) throw new Error('Converted quantity must be greater than zero.');
         if (qty > ib.available_qty) throw new Error(`Insufficient stock for ${ib.product_name}. Available: ${ib.available_qty}`);
 
         if (ib.is_reusable === 1) {
@@ -423,9 +489,10 @@ export function registerProductionAndLabourRoutes(app: Express): void {
             nurseryId(req)
           );
           await db.prepare(
-            `INSERT INTO production_inputs (production_batch_id, product_id, inventory_batch_id, quantity_used, unit, unit_cost, total_cost, is_reusable, tray_status, notes, nursery_id)
-             VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'ISSUED', ?, ?)`
-          ).run(batchId, ib.product_id, invBatchId, qty, ib.unit, uCost, tCost, notes, nurseryId(req));
+            `INSERT INTO production_inputs
+             (production_batch_id, product_id, inventory_batch_id, quantity_used, unit, entered_quantity, entered_unit, unit_cost, total_cost, is_reusable, tray_status, notes, nursery_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'ISSUED', ?, ?)`
+          ).run(batchId, ib.product_id, invBatchId, qty, ib.unit, enteredQty, quantityUnit, uCost, tCost, notes, nurseryId(req));
           await db.prepare(
             `INSERT INTO stock_transactions (tx_code, tx_date, product_id, inventory_batch_id, source, tx_type, quantity, unit, unit_cost, reference_type, reference_id, user_id, notes, nursery_id)
              VALUES (?, ?, ?, ?, ?, 'REUSABLE_TRAY_ISSUE', ?, ?, ?, 'production_batch', ?, ?, ?, ?)`
@@ -440,9 +507,10 @@ export function registerProductionAndLabourRoutes(app: Express): void {
             nurseryId(req)
           );
           await db.prepare(
-            `INSERT INTO production_inputs (production_batch_id, product_id, inventory_batch_id, quantity_used, unit, unit_cost, total_cost, is_reusable, tray_status, notes, nursery_id)
-             VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'CONSUMED', ?, ?)`
-          ).run(batchId, ib.product_id, invBatchId, qty, ib.unit, ib.unit_cost, tCost, notes, nurseryId(req));
+            `INSERT INTO production_inputs
+             (production_batch_id, product_id, inventory_batch_id, quantity_used, unit, entered_quantity, entered_unit, unit_cost, total_cost, is_reusable, tray_status, notes, nursery_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'CONSUMED', ?, ?)`
+          ).run(batchId, ib.product_id, invBatchId, qty, ib.unit, enteredQty, quantityUnit, ib.unit_cost, tCost, notes, nurseryId(req));
           await db.prepare(
             `INSERT INTO stock_transactions (tx_code, tx_date, product_id, inventory_batch_id, source, tx_type, quantity, unit, unit_cost, reference_type, reference_id, user_id, notes, nursery_id)
              VALUES (?, ?, ?, ?, ?, 'PRODUCTION_CONSUMPTION', ?, ?, ?, 'production_batch', ?, ?, ?, ?)`
@@ -564,21 +632,21 @@ export function registerProductionAndLabourRoutes(app: Express): void {
         const stage = toStr(b.stage) || existing.stage;
         const germinated = b.germinated_qty !== undefined ? Math.max(0, toNum(b.germinated_qty)) : existing.germinated_qty;
         const baseSeedCount = existing.total_seeds_used > 0 ? existing.total_seeds_used : germinated;
-        const notGerminated = Math.max(0, baseSeedCount - germinated);
-        const germRate = baseSeedCount > 0 ? Number(((germinated / baseSeedCount) * 100).toFixed(2)) : 0;
-
         const healthy = b.healthy_qty !== undefined ? Math.max(0, toNum(b.healthy_qty)) : existing.healthy_qty;
         const weak = b.weak_qty !== undefined ? Math.max(0, toNum(b.weak_qty)) : existing.weak_qty;
         const dead = b.dead_qty !== undefined ? Math.max(0, toNum(b.dead_qty)) : existing.dead_qty;
         const damaged = b.damaged_qty !== undefined ? Math.max(0, toNum(b.damaged_qty)) : existing.damaged_qty;
         const rejected = b.rejected_qty !== undefined ? Math.max(0, toNum(b.rejected_qty)) : existing.rejected_qty;
+        const { notGerminated, germinationRate } = calculateProductionProgress(baseSeedCount, {
+          germinated, healthy, weak, dead, damaged, rejected,
+        });
 
         await db.prepare(
           `UPDATE production_batches SET
             stage = ?, germinated_qty = ?, not_germinated_qty = ?, germination_rate = ?,
             healthy_qty = ?, weak_qty = ?, dead_qty = ?, damaged_qty = ?, rejected_qty = ?
            WHERE id = ? AND nursery_id = ?`
-        ).run(stage, germinated, notGerminated, germRate, healthy, weak, dead, damaged, rejected, batchId, nurseryId(req));
+        ).run(stage, germinated, notGerminated, germinationRate, healthy, weak, dead, damaged, rejected, batchId, nurseryId(req));
 
         await db.prepare(
           `INSERT INTO batch_activities (production_batch_id, activity_date, stage, quantity_observed, status, responsible_person, notes, nursery_id)
@@ -610,10 +678,11 @@ export function registerProductionAndLabourRoutes(app: Express): void {
     try {
       const result = await runInTransaction(async (db) => {
         const pb = await db.prepare('SELECT * FROM production_batches WHERE id = ? AND nursery_id = ?').get(batchId, nurseryId(req)) as
-          | { id: number; batch_code: string; target_product_id: number; crop_name: string; variety: string; total_batch_cost: number; ready_batch_id: number | null; rejected_qty: number }
+          | { id: number; batch_code: string; target_product_id: number; crop_name: string; variety: string; total_batch_cost: number; ready_batch_id: number | null; rejected_qty: number; healthy_qty: number }
           | undefined;
         if (!pb) throw new Error('Production batch not found.');
         if (pb.ready_batch_id) throw new Error('This batch has already been transferred to Ready Plants Inventory.');
+        assertSaleableQuantityWithinHealthyStock(healthyQty, Number(pb.healthy_qty));
 
         const targetProd = await db
           .prepare('SELECT id, unit, default_selling_rate FROM products WHERE id = ? AND nursery_id = ?')
@@ -691,15 +760,22 @@ export function registerProductionAndLabourRoutes(app: Express): void {
 
   // ---------------- LABOUR MANAGEMENT ----------------
   app.get('/api/labour', requireTenantAuth, async (req: AuthenticatedRequest, res) => {
-    const rows = await getDb()
-      .prepare(
-        `SELECT l.*,
-          COALESCE((SELECT SUM(le.total_amount) FROM labour_entries le WHERE le.labour_id = l.id AND le.nursery_id = l.nursery_id), 0) AS total_earned,
-          COALESCE((SELECT SUM(le.paid_amount) FROM labour_entries le WHERE le.labour_id = l.id AND le.nursery_id = l.nursery_id), 0) AS total_paid,
-          COALESCE((SELECT SUM(le.pending_amount) FROM labour_entries le WHERE le.labour_id = l.id AND le.nursery_id = l.nursery_id), 0) AS total_pending
-         FROM labour l WHERE l.nursery_id = ? ORDER BY l.name ASC`
-      )
-      .all(nurseryId(req));
+    const rows = req.user?.role === 'nursery_admin'
+      ? await getDb()
+        .prepare(
+          `SELECT l.*,
+            COALESCE((SELECT SUM(le.total_amount) FROM labour_entries le WHERE le.labour_id = l.id AND le.nursery_id = l.nursery_id), 0) AS total_earned,
+            COALESCE((SELECT SUM(le.paid_amount) FROM labour_entries le WHERE le.labour_id = l.id AND le.nursery_id = l.nursery_id), 0) AS total_paid,
+            COALESCE((SELECT SUM(le.pending_amount) FROM labour_entries le WHERE le.labour_id = l.id AND le.nursery_id = l.nursery_id), 0) AS total_pending
+           FROM labour l WHERE l.nursery_id = ? ORDER BY l.name ASC`
+        )
+        .all(nurseryId(req))
+      : await getDb()
+        .prepare(
+          `SELECT id, labour_code, name, mobile, work_type, status
+           FROM labour WHERE nursery_id = ? ORDER BY name ASC`
+        )
+        .all(nurseryId(req));
     res.json({ labour: rows });
   });
 
@@ -732,7 +808,48 @@ export function registerProductionAndLabourRoutes(app: Express): void {
     res.status(201).json({ labour: await getDb().prepare('SELECT * FROM labour WHERE id = ? AND nursery_id = ?').get(id, nurseryId(req)) });
   });
 
-  app.get('/api/labour/entries', requireTenantAuth, async (req: AuthenticatedRequest, res) => {
+  app.put('/api/labour/:id', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+    const id = toNum(req.params.id);
+    const name = toStr(req.body?.name);
+    const mobile = toStr(req.body?.mobile);
+    const address = toStr(req.body?.address);
+    const workType = toStr(req.body?.work_type);
+    const joiningDate = toStr(req.body?.joining_date);
+    const status = toStr(req.body?.status).toUpperCase();
+    const parsedDate = new Date(`${joiningDate}T00:00:00.000Z`);
+    if (!Number.isInteger(id) || id <= 0 || !name || name.length > 255 ||
+      !mobile || mobile.length > 64 || address.length > 2000 || !workType || workType.length > 128 ||
+      Number.isNaN(parsedDate.getTime()) || parsedDate.toISOString().slice(0, 10) !== joiningDate ||
+      !['ACTIVE', 'INACTIVE'].includes(status)) {
+      res.status(400).json({ error: 'Provide valid worker details, joining date, and status.' });
+      return;
+    }
+    const nursery = nurseryId(req);
+    const updated = await runInTransaction(async (db) => {
+      const current = await db.prepare(
+        'SELECT id, name FROM labour WHERE id = ? AND nursery_id = ? FOR UPDATE'
+      ).get<{ id: number; name: string }>(id, nursery);
+      if (!current) return false;
+      await db.prepare(
+        `UPDATE labour SET name = ?, mobile = ?, address = ?, work_type = ?,
+          joining_date = ?, status = ? WHERE id = ? AND nursery_id = ?`
+      ).run(name, mobile, address, workType, joiningDate, status, id, nursery);
+      await logAudit(req.user!.id, 'UPDATE', 'labour', id, `Updated worker ${current.name}`);
+      return true;
+    });
+    if (!updated) {
+      res.status(404).json({ error: 'Worker was not found in this nursery.' });
+      return;
+    }
+    res.json({
+      worker: await getDb().prepare(
+        `SELECT id, labour_code, name, mobile, address, work_type, joining_date, status
+         FROM labour WHERE id = ? AND nursery_id = ?`
+      ).get(id, nursery),
+    });
+  });
+
+  app.get('/api/labour/entries', requireNurseryAdmin, async (req: AuthenticatedRequest, res) => {
     const labourId = toNum(req.query.labour_id);
     const from = toStr(req.query.from);
     const to = toStr(req.query.to);
@@ -760,7 +877,7 @@ export function registerProductionAndLabourRoutes(app: Express): void {
     res.json({ entries: await getDb().prepare(sql).all(...params) });
   });
 
-  app.post('/api/labour/entries', requireTenantAuth, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/labour/entries', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const b = req.body ?? {};
     const labourId = toNum(b.labour_id);
     const workDate = toStr(b.work_date) || todayISO();
@@ -815,7 +932,7 @@ export function registerProductionAndLabourRoutes(app: Express): void {
     }
   });
 
-  app.get('/api/labour/payments', requireTenantAuth, async (req: AuthenticatedRequest, res) => {
+  app.get('/api/labour/payments', requireNurseryAdmin, async (req: AuthenticatedRequest, res) => {
     const rows = await getDb()
       .prepare(
         `SELECT lp.*, l.name AS labour_name, le.entry_code
@@ -831,58 +948,98 @@ export function registerProductionAndLabourRoutes(app: Express): void {
 
   app.post('/api/labour/payments', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const labourId = toNum(req.body?.labour_id);
-    const entryId = toNum(req.body?.labour_entry_id) || null;
+    const rawEntryId = req.body?.labour_entry_id;
+    const entryId = rawEntryId == null || rawEntryId === '' ? null : toNum(rawEntryId);
     const amount = toNum(req.body?.amount);
     const paymentDate = toStr(req.body?.payment_date) || todayISO();
     const paymentMode = toStr(req.body?.payment_mode) || 'Cash';
-    if (!labourId || amount <= 0) {
-      res.status(400).json({ error: 'Worker and positive payment amount are required.' });
+    const referenceNo = toStr(req.body?.reference_no);
+    const notes = toStr(req.body?.notes);
+    const idempotencyKey = toStr(req.body?.idempotency_key);
+    const parsedDate = new Date(`${paymentDate}T00:00:00.000Z`);
+    if (!Number.isInteger(labourId) || labourId <= 0 ||
+      (entryId !== null && (!Number.isInteger(entryId) || entryId <= 0)) ||
+      !isValidPaymentAmount(amount) || !isValidIdempotencyKey(idempotencyKey) ||
+      Number.isNaN(parsedDate.getTime()) || parsedDate.toISOString().slice(0, 10) !== paymentDate ||
+      paymentMode.length > 32 || referenceNo.length > 128 || notes.length > 512) {
+      res.status(400).json({ error: 'Provide a valid worker, entry, payment amount, date, method, and idempotency key.' });
       return;
     }
 
     try {
       const result = await runInTransaction(async (db) => {
-        const worker = await db.prepare('SELECT id FROM labour WHERE id = ? AND nursery_id = ?').get(labourId, nurseryId(req));
+        const nursery = nurseryId(req);
+        const worker = await db.prepare(
+          'SELECT id FROM labour WHERE id = ? AND nursery_id = ? FOR UPDATE'
+        ).get(labourId, nursery);
         if (!worker) throw new Error('Worker not found.');
+        const existing = await db.prepare(
+          `SELECT payment_code, labour_id, labour_entry_id, payment_date, amount, payment_mode, reference_no
+           FROM labour_payments WHERE nursery_id = ? AND idempotency_key = ? FOR UPDATE`
+        ).get<{
+          payment_code: string;
+          labour_id: number;
+          labour_entry_id: number | null;
+          payment_date: string;
+          amount: number;
+          payment_mode: string;
+          reference_no: string;
+        }>(nursery, idempotencyKey);
+        if (existing) {
+          if (Number(existing.labour_id) !== labourId ||
+            (existing.labour_entry_id === null ? null : Number(existing.labour_entry_id)) !== entryId ||
+            Number(existing.amount) !== amount || existing.payment_date !== paymentDate ||
+            existing.payment_mode !== paymentMode || existing.reference_no !== referenceNo) {
+            throw new Error('This idempotency key was already used for a different payment.');
+          }
+          return { payment_code: existing.payment_code, duplicate: true };
+        }
+
         let remaining = amount;
+        let pendingEntries: Array<{ id: number; paid_amount: number; pending_amount: number }> = [];
         if (entryId) {
-          const entry = await db.prepare('SELECT id, paid_amount, pending_amount FROM labour_entries WHERE id = ? AND labour_id = ? AND nursery_id = ?').get(entryId, labourId, nurseryId(req)) as
+          const entry = await db.prepare(
+            'SELECT id, paid_amount, pending_amount FROM labour_entries WHERE id = ? AND labour_id = ? AND nursery_id = ? FOR UPDATE'
+          ).get(entryId, labourId, nursery) as
             | { id: number; paid_amount: number; pending_amount: number }
             | undefined;
           if (!entry) throw new Error('Labour entry not found.');
-          const apply = Math.min(remaining, entry.pending_amount);
-          await db.prepare('UPDATE labour_entries SET paid_amount = ?, pending_amount = ? WHERE id = ? AND nursery_id = ?').run(
-            Number((entry.paid_amount + apply).toFixed(2)),
-            Number((entry.pending_amount - apply).toFixed(2)),
-            entry.id,
-            nurseryId(req)
-          );
-          remaining -= apply;
+          pendingEntries = entry.pending_amount > 0 ? [entry] : [];
         } else {
-          const pendingEntries = await db
-            .prepare('SELECT id, paid_amount, pending_amount FROM labour_entries WHERE labour_id = ? AND nursery_id = ? AND pending_amount > 0 ORDER BY work_date ASC, id ASC')
-            .all(labourId, nurseryId(req)) as Array<{ id: number; paid_amount: number; pending_amount: number }>;
-          for (const entry of pendingEntries) {
-            if (remaining <= 0) break;
-            const apply = Math.min(remaining, entry.pending_amount);
-            await db.prepare('UPDATE labour_entries SET paid_amount = ?, pending_amount = ? WHERE id = ? AND nursery_id = ?').run(
-              Number((entry.paid_amount + apply).toFixed(2)),
-              Number((entry.pending_amount - apply).toFixed(2)),
-              entry.id,
-              nurseryId(req)
-            );
-            remaining -= apply;
-          }
+          pendingEntries = await db
+            .prepare(`SELECT id, paid_amount, pending_amount FROM labour_entries
+              WHERE labour_id = ? AND nursery_id = ? AND pending_amount > 0
+              ORDER BY work_date ASC, id ASC FOR UPDATE`)
+            .all(labourId, nursery) as Array<{ id: number; paid_amount: number; pending_amount: number }>;
         }
-        const payCode = await nextCode('LPAY', 'labour_payments', 'payment_code');
+
+        const outstanding = Number(pendingEntries.reduce((total, entry) => total + Number(entry.pending_amount), 0).toFixed(2));
+        if (amount > outstanding) throw new Error('Payment exceeds the worker’s outstanding labour balance.');
+        for (const entry of pendingEntries) {
+          if (remaining <= 0) break;
+          const apply = Math.min(remaining, Number(entry.pending_amount));
+          await db.prepare(
+            'UPDATE labour_entries SET paid_amount = ?, pending_amount = ? WHERE id = ? AND nursery_id = ?'
+          ).run(
+            Number((Number(entry.paid_amount) + apply).toFixed(2)),
+            Number((Number(entry.pending_amount) - apply).toFixed(2)),
+            entry.id,
+            nursery
+          );
+          remaining = Number((remaining - apply).toFixed(2));
+        }
+        if (remaining > 0.001) throw new Error('Payment could not be fully allocated to labour entries.');
+        const payCode = await nextCode('LPAY', 'labour_payments', 'payment_code', nursery);
         await db.prepare(
-          `INSERT INTO labour_payments (payment_code, labour_id, labour_entry_id, payment_date, amount, payment_mode, reference_no, notes, nursery_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        ).run(payCode, labourId, entryId, paymentDate, amount, paymentMode, toStr(req.body?.reference_no), toStr(req.body?.notes), nurseryId(req));
+          `INSERT INTO labour_payments
+            (payment_code, labour_id, labour_entry_id, payment_date, amount, payment_mode,
+             reference_no, notes, nursery_id, idempotency_key)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(payCode, labourId, entryId, paymentDate, amount, paymentMode, referenceNo, notes, nursery, idempotencyKey);
         await logAudit((req.user?.id || null), 'PAYMENT', 'labour_payment', labourId, `Paid labour ${payCode} ₹${amount}`);
-        return { payment_code: payCode };
+        return { payment_code: payCode, duplicate: false };
       });
-      res.status(201).json(result);
+      res.status(result.duplicate ? 200 : 201).json(result);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Labour payment failed.' });
     }

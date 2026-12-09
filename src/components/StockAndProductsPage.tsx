@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Search, Plus, Download, PackageCheck, RefreshCw } from 'lucide-react';
 import { apiFetch, exportToCsv, formatDate, formatINR, formatNumber, todayISO } from '../lib/api.ts';
 import { getProductTypeLabel, getStatusLabel, tr, type Lang } from '../i18n/translations.ts';
+import { UnitsManagementPage } from './UnitsManagementPage.tsx';
 
 export interface Category {
   id: number;
@@ -67,6 +68,13 @@ export interface InventoryBatch {
   min_stock_level: number;
   is_reusable: number;
   status: string;
+  seed_packet_lot_id?: number | null;
+  seed_packet_weight_g?: number | null;
+  seeds_per_packet?: number | null;
+  packets_purchased?: number | null;
+  seed_purchase_price_per_packet?: number | null;
+  seed_crop_name?: string | null;
+  seed_brand?: string | null;
 }
 
 interface StockTransaction {
@@ -308,6 +316,7 @@ export const StockAndProductsPage: React.FC<{
     ['low_stock', tr('navLowStock', lang)],
     ['expiring_stock', tr('navExpiringStock', lang)],
     ['products', tr('navProductMaster', lang)],
+    ['units', tr('navUnits', lang)],
   ];
 
   const handleExport = () => {
@@ -352,6 +361,10 @@ export const StockAndProductsPage: React.FC<{
       );
     }
   };
+
+  if (subView === 'units') {
+    return <UnitsManagementPage lang={lang} onBack={() => onSubViewChange('all_stock')} notify={notify} />;
+  }
 
   return (
     <div className="space-y-5">

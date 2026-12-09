@@ -58,8 +58,8 @@ export function isDesktopMode(): boolean {
   return process.env.NURSERY_DESKTOP_MODE === 'true';
 }
 
-const databaseName = (process.env.DB_NAME || process.env.DB_DATABASE)?.trim();
-const databaseUser = (process.env.DB_USER || process.env.DB_USERNAME)?.trim();
+const databaseName = process.env.DB_DATABASE?.trim();
+const databaseUser = process.env.DB_USERNAME?.trim();
 const databasePassword = process.env.DB_PASSWORD ?? '';
 const databaseHost = process.env.DB_HOST?.trim();
 const databasePort = Number(process.env.DB_PORT || 3306);
@@ -69,7 +69,7 @@ const databaseSslCa = process.env.DB_SSL_CA?.replace(/\\n/g, '\n').trim();
 const isProduction = process.env.NODE_ENV === 'production';
 
 if (!databaseHost || !databaseName || !databaseUser) {
-  throw new Error('MySQL configuration is incomplete. Set DB_HOST, DB_NAME (or DB_DATABASE), and DB_USER (or DB_USERNAME).');
+  throw new Error('MySQL configuration is incomplete. Set DB_HOST, DB_DATABASE, and DB_USERNAME.');
 }
 if (isProduction && !databasePassword) {
   throw new Error('DB_PASSWORD must be configured in production.');
@@ -207,19 +207,78 @@ export async function nextCode(
   column: string,
   tenantId = getCurrentNurseryId()
 ): Promise<string> {
-  const db = getDb();
-  const nurseryId = tenantId;
-  const row = await db
-    .prepare(`SELECT COUNT(*) AS cnt FROM ${table}${nurseryId ? ' WHERE nursery_id = ?' : ''}`)
-    .get<{ cnt: number }>(...(nurseryId ? [nurseryId] : []));
-  let seq = (row?.cnt ?? 0) + 1;
-  while (true) {
-    const candidate = `${prefix}-${String(seq).padStart(4, '0')}`;
-    const exists = await db
-      .prepare(`SELECT 1 FROM ${table} WHERE ${column} = ?${nurseryId ? ' AND nursery_id = ?' : ''} LIMIT 1`)
-      .get(...(nurseryId ? [candidate, nurseryId] : [candidate]));
-    if (!exists) return candidate;
-    seq += 1;
+  if (!/^[A-Za-z0-9_-]{1,32}$/.test(prefix) ||
+    !/^[A-Za-z0-9_]+$/.test(table) ||
+    !/^[A-Za-z0-9_]+$/.test(column)) {
+    throw new Error('Document code configuration contains an invalid identifier.');
+  }
+  const scopeId = tenantId ?? 0;
+  if (!Number.isSafeInteger(scopeId) || scopeId < 0) {
+    throw new Error('Document code requires a valid tenant scope.');
+  }
+
+  const reserve = async (connection: PoolConnection): Promise<string> => {
+    await connection.query(
+      `INSERT INTO code_sequences (scope_id, table_name, prefix, next_sequence)
+       VALUES (?, ?, ?, LAST_INSERT_ID(2))
+       ON DUPLICATE KEY UPDATE next_sequence = LAST_INSERT_ID(next_sequence + 1)`,
+      [scopeId, table, prefix]
+    );
+    const [rows] = await connection.query<RowDataPacket[]>(
+      'SELECT LAST_INSERT_ID() AS next_sequence'
+    );
+    const firstRow = rows[0] as { next_sequence: number } | undefined;
+    let sequence = Number(firstRow?.next_sequence ?? 0) - 1;
+    if (!Number.isSafeInteger(sequence) || sequence < 1) {
+      throw new Error('Document code sequence is invalid.');
+    }
+
+    while (true) {
+      const candidate = `${prefix}-${String(sequence).padStart(4, '0')}`;
+      const [existingRows] = await connection.query<RowDataPacket[]>(
+        `SELECT 1 FROM \`${table}\`
+         WHERE \`${column}\` = ?${scopeId ? ' AND nursery_id = ?' : ''}
+         LIMIT 1`,
+        scopeId ? [candidate, scopeId] : [candidate]
+      );
+      if (existingRows.length === 0) {
+        return candidate;
+      }
+      await connection.query(
+        `UPDATE code_sequences SET next_sequence = LAST_INSERT_ID(next_sequence + 1)
+         WHERE scope_id = ? AND table_name = ? AND prefix = ?`,
+        [scopeId, table, prefix]
+      );
+      const [nextRows] = await connection.query<RowDataPacket[]>(
+        'SELECT LAST_INSERT_ID() AS next_sequence'
+      );
+      sequence = Number((nextRows[0] as { next_sequence: number } | undefined)?.next_sequence ?? 0) - 1;
+      if (!Number.isSafeInteger(sequence)) {
+        throw new Error('Document code sequence exceeded the supported range.');
+      }
+    }
+  };
+
+  const activeConnection = activeTransaction.getStore();
+  if (activeConnection) {
+    return reserve(activeConnection);
+  }
+
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const code = await reserve(connection);
+    await connection.commit();
+    return code;
+  } catch (error) {
+    try {
+      await connection.rollback();
+    } catch (rollbackError) {
+      console.error('[db] Document code sequence rollback failed:', rollbackError);
+    }
+    throw error;
+  } finally {
+    connection.release();
   }
 }
 

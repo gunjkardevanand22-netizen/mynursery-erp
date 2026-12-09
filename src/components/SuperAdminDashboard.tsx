@@ -394,7 +394,7 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ user, 
               ))}
               <label className={labelClass}>
                 {selectedId ? 'New Password (optional)' : 'Initial Password'}
-                <input className={inputClass} type="password" autoComplete="new-password" required={!selectedId} minLength={8} value={form.password} onChange={(event) => setField('password', event.target.value)} />
+                <input className={inputClass} type="password" autoComplete="new-password" required={!selectedId} minLength={12} value={form.password} onChange={(event) => setField('password', event.target.value)} />
               </label>
               {selectedId && (
                 <label className={labelClass}>
@@ -442,7 +442,7 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ user, 
                   className={inputClass}
                   required={field !== 'email' && field !== 'mobile'}
                   type={field === 'password' ? 'password' : 'text'}
-                  minLength={field === 'password' ? 8 : undefined}
+                  minLength={field === 'password' ? 12 : undefined}
                   autoComplete={field === 'password' ? 'new-password' : undefined}
                   value={staffForm[field]}
                   onChange={(event) => setStaffForm((current) => ({ ...current, [field]: event.target.value }))}

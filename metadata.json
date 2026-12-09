@@ -1,6 +1,5 @@
 {
   "name": "My Nursery",
   "description": "Complete Nursery Management ERP and installable PWA for commercial plant nurseries in India with inventory, plant purchase inspection, sowing production, bilingual Marathi/English billing, and harvest follow-ups.",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "requestFramePermissions": []
 }

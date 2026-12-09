@@ -33,6 +33,16 @@ label {
 }
 
 @media print {
+  @page {
+    size: A4;
+    margin: 12mm;
+  }
+
+  @page thermal-invoice {
+    size: 80mm 297mm;
+    margin: 4mm;
+  }
+
   body {
     background: #ffffff !important;
     color: #000000 !important;
@@ -50,4 +60,83 @@ label {
     padding: 0 !important;
     max-width: 100% !important;
   }
+
+  body.printing-invoice * {
+    visibility: hidden !important;
+  }
+
+  body.printing-invoice .invoice-print,
+  body.printing-invoice .invoice-print * {
+    visibility: visible !important;
+  }
+
+  body.printing-invoice .invoice-overlay {
+    position: absolute !important;
+    inset: 0 !important;
+    display: block !important;
+    background: #ffffff !important;
+    padding: 0 !important;
+  }
+
+  body.printing-invoice .invoice-print {
+    position: relative !important;
+    width: 100% !important;
+    max-width: none !important;
+    max-height: none !important;
+    overflow: visible !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: 0 !important;
+    box-shadow: none !important;
+  }
+
+  body.printing-invoice.thermal-invoice .invoice-print {
+    page: thermal-invoice;
+    width: 72mm !important;
+  }
+
+  body.printing-invoice table,
+  body.printing-invoice tr {
+    break-inside: avoid;
+  }
+}
+
+.invoice-thermal {
+  width: 72mm;
+  max-width: 72mm;
+  margin: 0 auto;
+  font-size: 10px;
+}
+
+.invoice-thermal .thermal-hide {
+  display: none !important;
+}
+
+.invoice-thermal table {
+  table-layout: fixed;
+  font-size: 10px;
+}
+
+.invoice-thermal th,
+.invoice-thermal td {
+  padding: 2mm 1mm !important;
+  overflow-wrap: anywhere;
+}
+
+.invoice-thermal > div:first-child {
+  flex-direction: column !important;
+}
+
+.invoice-thermal .invoice-summary {
+  display: block !important;
+}
+
+.invoice-thermal .invoice-summary > div {
+  width: 100% !important;
+  max-width: none !important;
+}
+
+.invoice-thermal .invoice-summary > div:last-child {
+  padding-top: 4mm !important;
+  margin-top: 4mm !important;
 }

@@ -9,6 +9,7 @@ import {
   Tractor,
   FileText,
   CalendarClock,
+  ListTodo,
   BarChart3,
   Settings,
   Bell,
@@ -35,7 +36,11 @@ import { StockAndProductsPage } from './components/StockAndProductsPage.tsx';
 import { PurchaseAndSuppliersPage } from './components/PurchaseAndSuppliersPage.tsx';
 import { ProductionPage } from './components/ProductionPage.tsx';
 import { LabourAndExpensesPage } from './components/LabourAndExpensesPage.tsx';
+import { AttendancePayrollPage } from './components/AttendancePayrollPage.tsx';
+import { SeedPacketsManagementPage } from './components/SeedPacketsManagementPage.tsx';
 import { SalesBillingAndFarmersPage } from './components/SalesBillingAndFarmersPage.tsx';
+import { BookingsPage } from './components/BookingsPage.tsx';
+import { TasksPage } from './components/TasksPage.tsx';
 import { HarvestRemindersPage } from './components/HarvestRemindersPage.tsx';
 import { ReportsAndSettingsPage } from './components/ReportsAndSettingsPage.tsx';
 import {
@@ -55,6 +60,7 @@ type SectionId =
   | 'farmers'
   | 'sales'
   | 'harvest'
+  | 'tasks'
   | 'reports'
   | 'notifications'
   | 'settings';
@@ -83,6 +89,7 @@ const NAV_GROUPS: NavGroupConfig[] = [
       { sub: 'all_stock', labelKey: 'navAllStock' },
       { sub: 'plants', labelKey: 'navPlants' },
       { sub: 'seeds', labelKey: 'navSeeds' },
+      { sub: 'seed_packets', labelKey: 'navSeedPackets' },
       { sub: 'growing_materials', labelKey: 'navGrowingMaterials' },
       { sub: 'fertilizers', labelKey: 'navFertilizersChemicals' },
       { sub: 'trays', labelKey: 'navTraysContainers' },
@@ -92,6 +99,7 @@ const NAV_GROUPS: NavGroupConfig[] = [
       { sub: 'low_stock', labelKey: 'navLowStock' },
       { sub: 'expiring_stock', labelKey: 'navExpiringStock' },
       { sub: 'products', labelKey: 'navProductMaster' },
+      { sub: 'units', labelKey: 'navUnits' },
     ],
   },
   {
@@ -127,6 +135,7 @@ const NAV_GROUPS: NavGroupConfig[] = [
       { sub: 'labour_list', labelKey: 'navLabourList' },
       { sub: 'labour_entry', labelKey: 'navDailyLabour' },
       { sub: 'labour_payments', labelKey: 'navLabourPayments' },
+      { sub: 'attendance', labelKey: 'navAttendance' },
     ],
   },
   {
@@ -157,6 +166,7 @@ const NAV_GROUPS: NavGroupConfig[] = [
     defaultSub: 'new_invoice',
     children: [
       { sub: 'new_invoice', labelKey: 'navNewInvoice' },
+      { sub: 'bookings', labelKey: 'navAdvanceBookings' },
       { sub: 'all_invoices', labelKey: 'navAllInvoices' },
       { sub: 'payments', labelKey: 'navPayments' },
       { sub: 'outstanding', labelKey: 'navOutstanding' },
@@ -175,6 +185,12 @@ const NAV_GROUPS: NavGroupConfig[] = [
       { sub: 'completed', labelKey: 'navCompletedFollowups' },
       { sub: 'follow_up_history', labelKey: 'navFollowupHistory' },
     ],
+  },
+  {
+    id: 'tasks',
+    labelKey: 'navTasks',
+    icon: ListTodo,
+    defaultSub: 'my',
   },
   {
     id: 'reports',
@@ -354,7 +370,12 @@ export default function App() {
       {NAV_GROUPS.map((group) => {
         const Icon = group.icon;
         const isActive = section === group.id;
-        const hasChildren = Boolean(group.children?.length);
+        const children = group.children?.filter((child) =>
+          user?.role === 'nursery_admin'
+          || group.id !== 'labour'
+          || !['labour_entry', 'labour_payments'].includes(child.sub)
+        );
+        const hasChildren = Boolean(children?.length);
         const isExpanded = expandedGroup === group.id;
 
         return (
@@ -408,7 +429,7 @@ export default function App() {
 
             {hasChildren && isExpanded && (!sidebarCollapsed || isMobileDrawer) && (
               <div className="mt-1 ml-4 pl-3 border-l border-slate-200 space-y-0.5">
-                {group.children!.map((child) => {
+                {children!.map((child) => {
                   const subActive = isActive && subView === child.sub;
                   return (
                     <button
@@ -592,7 +613,11 @@ export default function App() {
         <main className="flex-1 p-3 sm:p-5 lg:p-6 pb-20 md:pb-8 max-w-[1440px] w-full mx-auto">
           {section === 'dashboard' && <DashboardPage lang={lang} onNavigate={navigateTo} />}
 
-          {section === 'stock' && (
+          {section === 'stock' && subView === 'seed_packets' && (
+            <SeedPacketsManagementPage user={user} lang={lang} notify={notify} />
+          )}
+
+          {section === 'stock' && subView !== 'seed_packets' && (
             <StockAndProductsPage
               lang={lang}
               subView={subView}
@@ -619,17 +644,41 @@ export default function App() {
             />
           )}
 
-          {(section === 'labour' || section === 'expenses') && (
+          {section === 'labour' && subView !== 'attendance' && (
             <LabourAndExpensesPage
-              mode={section === 'labour' ? 'labour' : 'expenses'}
+              mode="labour"
               lang={lang}
+              isAdmin={user.role === 'nursery_admin'}
               subView={subView}
               onSubViewChange={setSubView}
               notify={notify}
             />
           )}
 
-          {(section === 'sales' || section === 'farmers') && (
+          {section === 'labour' && subView === 'attendance' && (
+            <AttendancePayrollPage user={user} lang={lang} notify={notify} />
+          )}
+
+          {section === 'expenses' && (
+            <LabourAndExpensesPage
+              mode="expenses"
+              lang={lang}
+              isAdmin={user.role === 'nursery_admin'}
+              subView={subView}
+              onSubViewChange={setSubView}
+              notify={notify}
+            />
+          )}
+
+          {section === 'sales' && subView === 'bookings' && (
+            <BookingsPage
+              lang={lang}
+              onOpenInvoices={() => setSubView('all_invoices')}
+              notify={notify}
+            />
+          )}
+
+          {(section === 'sales' || section === 'farmers') && !(section === 'sales' && subView === 'bookings') && (
             <SalesBillingAndFarmersPage
               mode={section === 'farmers' ? 'farmers' : 'sales'}
               lang={lang}
@@ -647,6 +696,8 @@ export default function App() {
               notify={notify}
             />
           )}
+
+          {section === 'tasks' && <TasksPage user={user} lang={lang} notify={notify} />}
 
           {(section === 'reports' || section === 'notifications' || section === 'settings') && (
             <ReportsAndSettingsPage

@@ -1,9 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Trash2, Printer, CreditCard, Eye, Search, UserCheck, Ban, Phone } from 'lucide-react';
-import { apiFetch, exportToCsv, formatDate, formatINR, formatNumber, todayISO } from '../lib/api.ts';
+import { apiFetch, createIdempotencyKey, exportToCsv, formatDate, formatINR, formatNumber, todayISO } from '../lib/api.ts';
+import { getUnitFactor as getUnitConversionFactor, getUnitOptions } from '../lib/unitConversions.ts';
+import type { UnitConversionRule } from '../lib/unitConversions.ts';
 import { getProductTypeLabel, getStatusLabel, tr, type Lang } from '../i18n/translations.ts';
 import type { InventoryBatch, Product } from './StockAndProductsPage.tsx';
 import { ConfirmDialog } from './PWAComponents.tsx';
+import QRCode from 'qrcode';
 
 interface Farmer {
   id: number;
@@ -40,6 +43,7 @@ interface SaleRow {
 
 interface BillLineDraft {
   product_id: number;
+  unit: string;
   source: '' | 'PURCHASED' | 'NURSERY_PRODUCED';
   inventory_batch_id: number; // 0 = FIFO default
   quantity: number;
@@ -61,6 +65,11 @@ interface CropDraft {
   notes: string;
 }
 
+interface PaymentAttempt {
+  key: string;
+  form: { amount: number; payment_date: string; payment_mode: string; reference_no: string; notes: string };
+}
+
 export const SalesBillingAndFarmersPage: React.FC<{
   mode: 'sales' | 'farmers';
   lang: Lang;
@@ -73,6 +82,7 @@ export const SalesBillingAndFarmersPage: React.FC<{
   const [sales, setSales] = useState<SaleRow[]>([]);
   const [payments, setPayments] = useState<Array<Record<string, unknown>>>([]);
   const [salesReturns, setSalesReturns] = useState<Array<Record<string, unknown>>>([]);
+  const [unitConversions, setUnitConversions] = useState<UnitConversionRule[]>([]);
   const [farmers, setFarmers] = useState<Farmer[]>([]);
   const [search, setSearch] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -99,8 +109,9 @@ export const SalesBillingAndFarmersPage: React.FC<{
 
   // Billing State
   const [invoiceDate, setInvoiceDate] = useState(todayISO());
+  const [vehicleNumber, setVehicleNumber] = useState('');
   const [lines, setLines] = useState<BillLineDraft[]>([
-    { product_id: 0, source: '', inventory_batch_id: 0, quantity: 1, selling_price: 0, discount: 0, tax_percent: 0 },
+    { product_id: 0, unit: '', source: '', inventory_batch_id: 0, quantity: 1, selling_price: 0, discount: 0, tax_percent: 0 },
   ]);
   const [globalDiscount, setGlobalDiscount] = useState(0);
   const [paymentOption, setPaymentOption] = useState<'PAID' | 'PARTIAL' | 'PENDING'>('PAID');
@@ -135,10 +146,15 @@ export const SalesBillingAndFarmersPage: React.FC<{
     nursery: Record<string, unknown>;
   } | null>(null);
   const [invoiceLang, setInvoiceLang] = useState<Lang>(lang);
+  const [invoiceFormat, setInvoiceFormat] = useState<'A4' | 'THERMAL'>('A4');
+  const [paymentQr, setPaymentQr] = useState('');
+  const [paymentQrError, setPaymentQrError] = useState('');
+  const [downloadingInvoice, setDownloadingInvoice] = useState(false);
 
   // Payment Collection Modal
   const [collectSale, setCollectSale] = useState<SaleRow | null>(null);
   const [collectForm, setCollectForm] = useState({ amount: 0, payment_date: todayISO(), payment_mode: 'Cash', reference_no: '', notes: '' });
+  const [salePaymentAttempts, setSalePaymentAttempts] = useState<Record<number, PaymentAttempt>>({});
 
   // Cancel Confirmation
   const [cancelSaleTarget, setCancelSaleTarget] = useState<SaleRow | null>(null);
@@ -170,7 +186,7 @@ export const SalesBillingAndFarmersPage: React.FC<{
 
   const loadAll = async () => {
     try {
-      const [pRes, bRes, sRes, fRes, payRes, srRes] = await Promise.all([
+      const [pRes, bRes, sRes, fRes, payRes, srRes, conversionRes] = await Promise.all([
         apiFetch<{ products: Product[] }>('/api/products?active=1'),
         apiFetch<{ batches: InventoryBatch[] }>('/api/stock/batches'),
         apiFetch<{ sales: SaleRow[] }>(
@@ -179,9 +195,11 @@ export const SalesBillingAndFarmersPage: React.FC<{
         apiFetch<{ farmers: Farmer[] }>(`/api/farmers?search=${encodeURIComponent(search)}`),
         apiFetch<{ payments: Array<Record<string, unknown>> }>('/api/payments'),
         apiFetch<{ returns: Array<Record<string, unknown>> }>('/api/sales-returns'),
+        apiFetch<{ conversions: UnitConversionRule[] }>('/api/unit-conversions'),
       ]);
       setProducts(pRes.products);
       setBatches(bRes.batches);
+      setUnitConversions(conversionRes.conversions);
       let salesList = sRes.sales;
       if (subView === 'outstanding') {
         const allS = await apiFetch<{ sales: SaleRow[] }>('/api/sales');
@@ -200,6 +218,52 @@ export const SalesBillingAndFarmersPage: React.FC<{
     loadAll();
     setInvoiceLang(lang);
   }, [mode, subView, lang]);
+
+  useEffect(() => {
+    if (!invoiceDetail) {
+      setPaymentQr('');
+      setPaymentQrError('');
+      document.body.classList.remove('printing-invoice');
+      document.body.classList.remove('thermal-invoice');
+      return;
+    }
+
+    document.body.classList.add('printing-invoice');
+    document.body.classList.toggle('thermal-invoice', invoiceFormat === 'THERMAL');
+    const upiId = String(invoiceDetail.nursery.upi_id ?? '').trim();
+    const amountDue = Math.max(0, Number(invoiceDetail.sale.pending_amount ?? 0));
+    if (!upiId || amountDue <= 0) {
+      setPaymentQr('');
+      setPaymentQrError('');
+      return () => {
+        document.body.classList.remove('printing-invoice');
+        document.body.classList.remove('thermal-invoice');
+      };
+    }
+
+    const paymentUri = new URLSearchParams({
+      pa: upiId,
+      pn: String(invoiceDetail.nursery.upi_payee_name || invoiceDetail.nursery.nursery_name || 'Nursery'),
+      am: amountDue.toFixed(2),
+      cu: String(invoiceDetail.nursery.currency || 'INR'),
+      tn: `Invoice ${String(invoiceDetail.sale.invoice_number)}`,
+    });
+    QRCode.toDataURL(`upi://pay?${paymentUri.toString()}`, { errorCorrectionLevel: 'M', margin: 1, width: 192 })
+      .then((dataUrl) => {
+        setPaymentQr(dataUrl);
+        setPaymentQrError('');
+      })
+      .catch((error: unknown) => {
+        console.error('[invoice] Payment QR generation failed:', error);
+        setPaymentQr('');
+        setPaymentQrError(error instanceof Error ? error.message : 'Payment QR could not be generated.');
+      });
+
+    return () => {
+      document.body.classList.remove('printing-invoice');
+      document.body.classList.remove('thermal-invoice');
+    };
+  }, [invoiceDetail, invoiceFormat]);
 
   // Auto-lookup farmer when 10 digits entered
   useEffect(() => {
@@ -241,12 +305,15 @@ export const SalesBillingAndFarmersPage: React.FC<{
 
   const getAvailableForLine = (ln: BillLineDraft): number => {
     if (!ln.product_id) return 0;
+    const product = products.find((item) => item.id === ln.product_id);
+    const factor = getUnitConversionFactor(unitConversions, ln.unit || product?.unit || '', product?.unit || '');
+    if (factor === null) return 0;
     if (ln.inventory_batch_id > 0) {
-      return batches.find((b) => b.id === ln.inventory_batch_id)?.available_qty ?? 0;
+      return (batches.find((b) => b.id === ln.inventory_batch_id)?.available_qty ?? 0) / factor;
     }
     return batches
       .filter((b) => b.product_id === ln.product_id && (!ln.source || b.source === ln.source))
-      .reduce((acc, b) => acc + b.available_qty, 0);
+      .reduce((acc, b) => acc + b.available_qty, 0) / factor;
   };
 
   const handleSubmitInvoice = async (e: React.FormEvent) => {
@@ -278,6 +345,7 @@ export const SalesBillingAndFarmersPage: React.FC<{
         method: 'POST',
         body: JSON.stringify({
           invoice_date: invoiceDate,
+          vehicle_number: vehicleNumber.trim(),
           farmer: foundFarmer
             ? { mobile: foundFarmer.mobile, name: foundFarmer.name }
             : { mobile: cleanMobile, ...newFarmer },
@@ -294,9 +362,10 @@ export const SalesBillingAndFarmersPage: React.FC<{
       await openInvoice(res.sale.id);
       // Reset billing form
       setFarmerMobile('');
+      setVehicleNumber('');
       setFoundFarmer(null);
       setNewFarmer({ name: '', alternate_mobile: '', village: '', taluka: '', district: '', state: 'Maharashtra', full_address: '', notes: '' });
-      setLines([{ product_id: 0, source: '', inventory_batch_id: 0, quantity: 1, selling_price: 0, discount: 0, tax_percent: 0 }]);
+      setLines([{ product_id: 0, unit: '', source: '', inventory_batch_id: 0, quantity: 1, selling_price: 0, discount: 0, tax_percent: 0 }]);
       setGlobalDiscount(0);
       setEnableHarvest(false);
       loadAll();
@@ -322,19 +391,66 @@ export const SalesBillingAndFarmersPage: React.FC<{
     }
   };
 
+  const downloadInvoicePdf = async () => {
+    if (!invoiceDetail) return;
+    setDownloadingInvoice(true);
+    try {
+      const { default: html2pdf } = await import('html2pdf.js');
+      const invoiceElement = document.getElementById('invoice-pdf-content');
+      if (!invoiceElement) throw new Error('Invoice content is not ready to export.');
+      const filename = `${String(invoiceDetail.sale.invoice_number).replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`;
+      const blob = await html2pdf()
+        .set({
+          margin: invoiceFormat === 'THERMAL' ? [4, 4, 4, 4] : [10, 10, 10, 10],
+          filename,
+          image: { type: 'jpeg', quality: 0.96 },
+          html2canvas: { scale: 2, useCORS: true, backgroundColor: '#ffffff' },
+          jsPDF: { unit: 'mm', format: invoiceFormat === 'THERMAL' ? [80, 297] : 'a4', orientation: 'portrait' },
+        })
+        .from(invoiceElement)
+        .outputPdf('blob');
+      const objectUrl = URL.createObjectURL(blob);
+      const downloadLink = document.createElement('a');
+      downloadLink.href = objectUrl;
+      downloadLink.download = filename;
+      document.body.appendChild(downloadLink);
+      downloadLink.click();
+      downloadLink.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+      notify('success', lang === 'mr' ? 'इनव्हॉइस PDF डाउनलोड झाले.' : 'Invoice PDF downloaded.');
+    } catch (error) {
+      notify('error', error instanceof Error ? error.message : 'Invoice PDF could not be downloaded.');
+    } finally {
+      setDownloadingInvoice(false);
+    }
+  };
+
   const handleCollectPayment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!collectSale) return;
+    const attempt = salePaymentAttempts[collectSale.id] ?? {
+      key: createIdempotencyKey(),
+      form: collectForm,
+    };
+    setSalePaymentAttempts((current) => ({ ...current, [collectSale.id]: attempt }));
+    setSubmitting(true);
     try {
       const res = await apiFetch<{ payment_code: string }>(`/api/sales/${collectSale.id}/payments`, {
         method: 'POST',
-        body: JSON.stringify(collectForm),
+        body: JSON.stringify({ ...attempt.form, idempotency_key: attempt.key }),
       });
       notify('success', `${lang === 'mr' ? 'पेमेंट जमा:' : 'Payment recorded:'} ${res.payment_code}`);
+      setSalePaymentAttempts((current) => {
+        const next = { ...current };
+        delete next[collectSale.id];
+        return next;
+      });
       setCollectSale(null);
       loadAll();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Payment failed');
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -486,6 +602,19 @@ export const SalesBillingAndFarmersPage: React.FC<{
                   className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm"
                 />
               </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  {lang === 'mr' ? 'वाहन क्रमांक' : 'Vehicle Number'}
+                </label>
+                <input
+                  type="text"
+                  maxLength={64}
+                  value={vehicleNumber}
+                  onChange={(e) => setVehicleNumber(e.target.value)}
+                  placeholder="e.g. MH 12 AB 1234"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm"
+                />
+              </div>
               <div className="flex items-end">
                 {foundFarmer ? (
                   <div className="w-full rounded-lg bg-green-50 border border-green-200 px-3 py-2 text-xs text-green-900 flex items-center justify-between">
@@ -568,7 +697,7 @@ export const SalesBillingAndFarmersPage: React.FC<{
                 onClick={() =>
                   setLines([
                     ...lines,
-                    { product_id: 0, source: '', inventory_batch_id: 0, quantity: 1, selling_price: 0, discount: 0, tax_percent: 0 },
+                    { product_id: 0, unit: '', source: '', inventory_batch_id: 0, quantity: 1, selling_price: 0, discount: 0, tax_percent: 0 },
                   ])
                 }
                 className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white"
@@ -591,7 +720,7 @@ export const SalesBillingAndFarmersPage: React.FC<{
 
                 return (
                   <div key={idx} className="rounded-xl border border-slate-200 bg-slate-50/50 p-4 space-y-3">
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-3 items-end">
                       <div className="sm:col-span-2">
                         <label className="block text-xs font-medium text-slate-700 mb-1">{tr('product', lang)} *</label>
                         <select
@@ -610,6 +739,7 @@ export const SalesBillingAndFarmersPage: React.FC<{
                             copy[idx] = {
                               ...ln,
                               product_id: pid,
+                              unit: p?.unit ?? '',
                               source: autoSource,
                               inventory_batch_id: 0,
                               selling_price: p?.default_selling_rate ?? 0,
@@ -629,6 +759,34 @@ export const SalesBillingAndFarmersPage: React.FC<{
                         </select>
                       </div>
 
+                      <div>
+                        <label className="block text-xs font-medium text-slate-700 mb-1">
+                          {lang === 'mr' ? 'विक्री एकक' : 'Sale Unit'}
+                        </label>
+                        <select
+                          disabled={!prod}
+                          value={ln.unit || prod?.unit || ''}
+                          onChange={(e) => {
+                            if (!prod) return;
+                            const unit = e.target.value;
+                            const factor = getUnitConversionFactor(unitConversions, unit, prod.unit);
+                            if (factor === null) {
+                              notify('error', `No conversion is configured from ${unit} to ${prod.unit}.`);
+                              return;
+                            }
+                            const selectedBatch = batches.find((batch) => batch.id === ln.inventory_batch_id);
+                            const basePrice = selectedBatch?.selling_price || prod.default_selling_rate;
+                            const copy = [...lines];
+                            copy[idx] = { ...ln, unit, selling_price: Number((basePrice * factor).toFixed(2)) };
+                            setLines(copy);
+                          }}
+                          className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white disabled:bg-slate-100"
+                        >
+                          {getUnitOptions(unitConversions, prod?.unit || '').map((option) => (
+                            <option key={option.code} value={option.code}>{option.label}</option>
+                          ))}
+                        </select>
+                      </div>
                       <div>
                         <label className="block text-xs font-medium text-slate-700 mb-1">
                           {tr('source', lang)} {isPlant ? '*' : ''}
@@ -672,7 +830,9 @@ export const SalesBillingAndFarmersPage: React.FC<{
                             copy[idx] = {
                               ...ln,
                               inventory_batch_id: bid,
-                              selling_price: bt && bt.selling_price > 0 ? bt.selling_price : ln.selling_price,
+                              selling_price: bt && bt.selling_price > 0
+                                ? Number((bt.selling_price * (getUnitConversionFactor(unitConversions, ln.unit || prod?.unit || '', prod?.unit || '') ?? 1)).toFixed(2))
+                                : ln.selling_price,
                             };
                             setLines(copy);
                           }}
@@ -740,6 +900,7 @@ export const SalesBillingAndFarmersPage: React.FC<{
                           <input
                             type="number"
                             min="0"
+                            max={ln.quantity * ln.selling_price}
                             value={ln.discount || ''}
                             onChange={(e) => {
                               const copy = [...lines];
@@ -878,6 +1039,7 @@ export const SalesBillingAndFarmersPage: React.FC<{
                 <input
                   type="number"
                   min="0"
+                  max={billSubtotal}
                   value={globalDiscount || ''}
                   onChange={(e) => setGlobalDiscount(Math.max(0, Number(e.target.value)))}
                   className="w-24 rounded border border-slate-300 px-2 py-1 text-right font-mono"
@@ -984,7 +1146,13 @@ export const SalesBillingAndFarmersPage: React.FC<{
                               type="button"
                               onClick={() => {
                                 setCollectSale(s);
-                                setCollectForm({ amount: s.pending_amount, payment_date: todayISO(), payment_mode: 'Cash', reference_no: '', notes: '' });
+                                setCollectForm(salePaymentAttempts[s.id]?.form ?? {
+                                  amount: s.pending_amount,
+                                  payment_date: todayISO(),
+                                  payment_mode: 'Cash',
+                                  reference_no: '',
+                                  notes: '',
+                                });
                               }}
                               className="inline-flex items-center gap-1 text-xs font-semibold text-green-700 hover:underline"
                             >
@@ -1248,8 +1416,8 @@ export const SalesBillingAndFarmersPage: React.FC<{
 
       {/* BILINGUAL PRINTABLE / PDF INVOICE MODAL */}
       {invoiceDetail && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
-          <div className="w-full max-w-3xl max-h-[92vh] overflow-y-auto rounded-xl bg-white border border-slate-200 p-6 shadow-xl print-sheet space-y-5">
+        <div className="invoice-overlay fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <div className="invoice-print w-full max-w-3xl max-h-[92vh] overflow-y-auto rounded-xl bg-white border border-slate-200 p-6 shadow-xl print-sheet space-y-5">
             <div className="no-print flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-200">
               <div className="flex items-center gap-2">
                 <span className="text-xs font-medium text-slate-600">Invoice Language:</span>
@@ -1269,6 +1437,10 @@ export const SalesBillingAndFarmersPage: React.FC<{
                 </button>
               </div>
               <div className="flex items-center gap-2">
+                <div className="no-print inline-flex rounded-lg bg-slate-100 p-1">
+                  <button type="button" onClick={() => setInvoiceFormat('A4')} aria-pressed={invoiceFormat === 'A4'} className={`rounded px-2 py-1.5 text-xs font-semibold ${invoiceFormat === 'A4' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'}`}>A4</button>
+                  <button type="button" onClick={() => setInvoiceFormat('THERMAL')} aria-pressed={invoiceFormat === 'THERMAL'} className={`rounded px-2 py-1.5 text-xs font-semibold ${invoiceFormat === 'THERMAL' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'}`}>Thermal 80mm</button>
+                </div>
                 <button
                   type="button"
                   onClick={() => window.print()}
@@ -1276,6 +1448,14 @@ export const SalesBillingAndFarmersPage: React.FC<{
                 >
                   <Printer className="w-4 h-4" />
                   <span>{tr('printPdf', invoiceLang)}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={downloadingInvoice || (Number(invoiceDetail.sale.pending_amount) > 0 && Boolean(String(invoiceDetail.nursery.upi_id ?? '').trim()) && !paymentQr && !paymentQrError)}
+                  onClick={() => void downloadInvoicePdf()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-green-200 bg-green-50 px-3 py-2 text-xs font-semibold text-green-800 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <span>{downloadingInvoice ? 'Preparing PDF…' : 'Download PDF'}</span>
                 </button>
                 <button
                   type="button"
@@ -1288,9 +1468,18 @@ export const SalesBillingAndFarmersPage: React.FC<{
             </div>
 
             {/* Clean Printable Invoice Body (Zero internal cost/profit shown!) */}
-            <div className="space-y-4">
+            <div id="invoice-pdf-content" className={`invoice-document space-y-4 ${invoiceFormat === 'THERMAL' ? 'invoice-thermal' : ''}`}>
               <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4 border-b border-slate-300 pb-4">
-                <div>
+                <div className="flex items-start gap-3">
+                  {Boolean(invoiceDetail.nursery.logo_url) && (
+                    <img
+                      src={String(invoiceDetail.nursery.logo_url)}
+                      alt={`${String(invoiceDetail.nursery.nursery_name || 'Nursery')} logo`}
+                      crossOrigin="anonymous"
+                      className="h-16 w-16 shrink-0 rounded-lg object-contain"
+                    />
+                  )}
+                  <div>
                   <h2 className="text-xl font-bold text-slate-900">{String(invoiceDetail.nursery.nursery_name || 'My Nursery')}</h2>
                   <p className="text-xs text-slate-600 mt-0.5">
                     {[invoiceDetail.nursery.address, invoiceDetail.nursery.village, invoiceDetail.nursery.taluka, invoiceDetail.nursery.district, invoiceDetail.nursery.state]
@@ -1303,6 +1492,7 @@ export const SalesBillingAndFarmersPage: React.FC<{
                   {Boolean(invoiceDetail.nursery.gst_number) && (
                     <p className="text-xs text-slate-600 font-mono">GSTIN: {String(invoiceDetail.nursery.gst_number)}</p>
                   )}
+                  </div>
                 </div>
                 <div className="sm:text-right">
                   <div className="text-sm font-bold text-green-800">{tr('taxInvoice', invoiceLang)}</div>
@@ -1310,6 +1500,11 @@ export const SalesBillingAndFarmersPage: React.FC<{
                   <div className="text-xs text-slate-600 font-mono">
                     {tr('invoiceDate', invoiceLang)}: {formatDate(String(invoiceDetail.sale.invoice_date))}
                   </div>
+                  {Boolean(invoiceDetail.sale.vehicle_number) && (
+                    <div className="text-xs text-slate-600 font-mono">
+                      {invoiceLang === 'mr' ? 'वाहन क्रमांक' : 'Vehicle No.'}: {String(invoiceDetail.sale.vehicle_number)}
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -1327,10 +1522,10 @@ export const SalesBillingAndFarmersPage: React.FC<{
                   <tr>
                     <th className="py-2 px-2.5">#</th>
                     <th className="py-2 px-2.5">{tr('product', invoiceLang)}</th>
-                    <th className="py-2 px-2.5">{tr('category', invoiceLang)}</th>
+                    <th className="thermal-hide py-2 px-2.5">{tr('category', invoiceLang)}</th>
                     <th className="py-2 px-2.5 text-right">{tr('quantity', invoiceLang)}</th>
-                    <th className="py-2 px-2.5 text-right">{tr('rate', invoiceLang)}</th>
-                    <th className="py-2 px-2.5 text-right">{tr('discount', invoiceLang)}</th>
+                    <th className="thermal-hide py-2 px-2.5 text-right">{tr('rate', invoiceLang)}</th>
+                    <th className="thermal-hide py-2 px-2.5 text-right">{tr('discount', invoiceLang)}</th>
                     <th className="py-2 px-2.5 text-right">{tr('total', invoiceLang)}</th>
                   </tr>
                 </thead>
@@ -1342,21 +1537,21 @@ export const SalesBillingAndFarmersPage: React.FC<{
                         {invoiceLang === 'mr' && it.product_name_mr ? String(it.product_name_mr) : String(it.product_name)}
                         {it.variety ? ` (${String(it.variety)})` : ''}
                       </td>
-                      <td className="py-2 px-2.5 text-slate-600">
+                      <td className="thermal-hide py-2 px-2.5 text-slate-600">
                         {invoiceLang === 'mr' && it.category_name_mr ? String(it.category_name_mr) : String(it.category_name)}
                       </td>
                       <td className="py-2 px-2.5 text-right font-mono">
-                        {formatNumber(Number(it.quantity))} {String(it.unit)}
+                        {formatNumber(Number(it.entered_quantity) || Number(it.quantity))} {String(it.entered_unit || it.unit)}
                       </td>
-                      <td className="py-2 px-2.5 text-right font-mono">{formatINR(Number(it.selling_price))}</td>
-                      <td className="py-2 px-2.5 text-right font-mono">{formatINR(Number(it.discount))}</td>
+                      <td className="thermal-hide py-2 px-2.5 text-right font-mono">{formatINR(Number(it.selling_price))}</td>
+                      <td className="thermal-hide py-2 px-2.5 text-right font-mono">{formatINR(Number(it.discount))}</td>
                       <td className="py-2 px-2.5 text-right font-mono font-semibold">{formatINR(Number(it.line_total))}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
 
-              <div className="flex flex-col sm:flex-row justify-between gap-4 pt-2">
+              <div className="invoice-summary flex flex-col sm:flex-row justify-between gap-4 pt-2">
                 <div className="text-xs text-slate-600 space-y-1 max-w-sm">
                   <div className="font-semibold text-slate-800">{tr('termsNotes', invoiceLang)}</div>
                   <p>{String(invoiceDetail.nursery.invoice_terms || '')}</p>
@@ -1379,6 +1574,21 @@ export const SalesBillingAndFarmersPage: React.FC<{
                     {tr('authorizedSign', invoiceLang)}
                   </div>
                 </div>
+                {paymentQr && (
+                  <div className="flex items-center justify-between gap-4 rounded-lg border border-slate-200 bg-slate-50 p-3">
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-800">{invoiceLang === 'mr' ? 'UPI द्वारे पैसे द्या' : 'Pay by UPI'}</h3>
+                      <p className="mt-1 text-xs text-slate-600">{String(invoiceDetail.nursery.upi_payee_name || invoiceDetail.nursery.nursery_name)}</p>
+                      <p className="font-mono text-xs text-slate-600">{String(invoiceDetail.nursery.upi_id)}</p>
+                      <p className="mt-1 text-sm font-bold text-green-800">{formatINR(Number(invoiceDetail.sale.pending_amount))} {invoiceLang === 'mr' ? 'बाकी' : 'due'}</p>
+                    </div>
+                    <img src={paymentQr} alt={`UPI payment QR for ${formatINR(Number(invoiceDetail.sale.pending_amount))}`} className="h-28 w-28 rounded bg-white p-1" />
+                  </div>
+                )}
+                {paymentQrError && <p role="status" className="no-print text-xs text-red-700">Payment QR unavailable: {paymentQrError}</p>}
+                {!paymentQr && !paymentQrError && Number(invoiceDetail.sale.pending_amount) > 0 && !String(invoiceDetail.nursery.upi_id ?? '').trim() && (
+                  <p className="no-print text-xs text-slate-500">Add a UPI ID under Settings to show a payment QR on invoices.</p>
+                )}
               </div>
             </div>
           </div>
@@ -1395,29 +1605,31 @@ export const SalesBillingAndFarmersPage: React.FC<{
             <p className="text-xs text-slate-600">
               {collectSale.farmer_name} · {tr('balanceDue', lang)}: <strong className="font-mono">{formatINR(collectSale.pending_amount)}</strong>
             </p>
+            {salePaymentAttempts[collectSale.id] && <p className="text-xs text-amber-800">{lang === 'mr' ? 'पेमेंट स्थिती निश्चित करण्यासाठी त्याच विनंतीचा पुन्हा प्रयत्न करा.' : 'Retry the same request to safely confirm the payment status.'}</p>}
             <input
               type="number"
               step="0.01"
               min="0.01"
               max={collectSale.pending_amount}
               required
+              disabled={submitting || Boolean(salePaymentAttempts[collectSale.id])}
               value={collectForm.amount}
               onChange={(e) => setCollectForm({ ...collectForm, amount: Number(e.target.value) })}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
             />
             <div className="grid grid-cols-2 gap-3">
-              <input type="date" value={collectForm.payment_date} onChange={(e) => setCollectForm({ ...collectForm, payment_date: e.target.value })} className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
-              <select value={collectForm.payment_mode} onChange={(e) => setCollectForm({ ...collectForm, payment_mode: e.target.value })} className="rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white">
+              <input type="date" disabled={submitting || Boolean(salePaymentAttempts[collectSale.id])} value={collectForm.payment_date} onChange={(e) => setCollectForm({ ...collectForm, payment_date: e.target.value })} className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+              <select disabled={submitting || Boolean(salePaymentAttempts[collectSale.id])} value={collectForm.payment_mode} onChange={(e) => setCollectForm({ ...collectForm, payment_mode: e.target.value })} className="rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white">
                 <option value="Cash">Cash</option>
                 <option value="UPI">UPI</option>
                 <option value="Bank Transfer">Bank Transfer</option>
                 <option value="Cheque">Cheque</option>
               </select>
             </div>
-            <input type="text" placeholder="Reference / Notes" value={collectForm.reference_no} onChange={(e) => setCollectForm({ ...collectForm, reference_no: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+            <input type="text" maxLength={255} placeholder="Reference / Notes" disabled={submitting || Boolean(salePaymentAttempts[collectSale.id])} value={collectForm.reference_no} onChange={(e) => setCollectForm({ ...collectForm, reference_no: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
             <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setCollectSale(null)} className="rounded-lg border border-slate-300 px-4 py-2 text-sm">{tr('cancel', lang)}</button>
-              <button type="submit" className="rounded-lg bg-green-700 px-4 py-2 text-sm font-semibold text-white">{tr('save', lang)}</button>
+              <button type="button" disabled={submitting} onClick={() => setCollectSale(null)} className="rounded-lg border border-slate-300 px-4 py-2 text-sm disabled:opacity-50">{tr('cancel', lang)}</button>
+              <button type="submit" disabled={submitting} className="rounded-lg bg-green-700 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">{submitting ? 'Saving…' : tr('save', lang)}</button>
             </div>
           </form>
         </div>

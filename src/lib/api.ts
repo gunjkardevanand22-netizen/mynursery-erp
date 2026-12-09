@@ -9,6 +9,12 @@ export function getAuthToken(): string | null {
   return memoryToken;
 }
 
+export function createIdempotencyKey(): string {
+  const bytes = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(bytes);
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
 export class ApiError extends Error {
   status: number;
   constructor(message: string, status: number) {
@@ -99,5 +105,46 @@ export function exportToCsv(filename: string, headers: string[], rows: Array<Arr
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+export async function exportToExcel(
+  filename: string,
+  headers: string[],
+  rows: Array<Array<string | number | null | undefined>>,
+  sheetName = 'Report'
+): Promise<void> {
+  const ExcelJS = await import('exceljs');
+  const workbook = new ExcelJS.Workbook();
+  workbook.creator = 'My Nursery ERP';
+  const worksheet = workbook.addWorksheet(sheetName.replace(/[\\/?*[\]:]/g, '').slice(0, 31) || 'Report');
+  const header = worksheet.addRow(headers);
+  header.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+  header.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF166534' } };
+  header.alignment = { vertical: 'middle' };
+  worksheet.views = [{ state: 'frozen', ySplit: 1 }];
+  worksheet.autoFilter = { from: 'A1', to: `${worksheet.getColumn(headers.length).letter}1` };
+  worksheet.addRows(rows.map((row) => row.map((value) => {
+    if (typeof value !== 'string') return value ?? null;
+    return /^[\t\r\n ]*[=+\-@]/.test(value) ? `'${value}` : value;
+  })));
+  worksheet.columns = headers.map((title, index) => {
+    const maxLength = Math.max(
+      title.length,
+      ...rows.map((row) => String(row[index] ?? '').length)
+    );
+    return { width: Math.min(Math.max(maxLength + 2, 12), 42) };
+  });
+  const buffer = await workbook.xlsx.writeBuffer();
+  const blob = new Blob([new Uint8Array(buffer)], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename.replace(/\.xlsx?$/i, '') + '.xlsx';
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
   URL.revokeObjectURL(url);
 }

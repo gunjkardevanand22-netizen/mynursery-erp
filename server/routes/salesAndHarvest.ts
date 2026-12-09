@@ -1,6 +1,9 @@
 import type { Express, Response } from 'express';
 import { getDb, logAudit, nextCode, runInTransaction, todayISO } from '../db.ts';
 import { requireNurseryAdmin, requireTenantAuth, type AuthenticatedRequest } from '../auth.ts';
+import { convertUnitQuantity, getUnitFactor } from '../unitConversion.ts';
+import { assertDiscountWithinAmount, assertSalesReturnWithinBalance } from '../salesDomain.ts';
+import { isValidIdempotencyKey } from '../paymentDomain.ts';
 
 function toNum(v: unknown, fallback = 0): number {
   const n = Number(v);
@@ -240,6 +243,7 @@ export function registerSalesAndHarvestRoutes(app: Express): void {
     const farmerInput = b.farmer ?? {};
     const mobile = toStr(farmerInput.mobile).replace(/\s+/g, '');
     const farmerName = toStr(farmerInput.name);
+    const vehicleNumber = toStr(b.vehicle_number).trim();
     const items = Array.isArray(b.items) ? b.items : [];
     const crops = Array.isArray(b.crops) ? b.crops : [];
     const paidAmountInput = Math.max(0, toNum(b.paid_amount));
@@ -250,6 +254,10 @@ export function registerSalesAndHarvestRoutes(app: Express): void {
       res.status(400).json({ error: 'Valid 10-digit farmer mobile number is required.' });
       return;
     }
+    if (vehicleNumber.length > 64) {
+      res.status(400).json({ error: 'Vehicle number must be 64 characters or fewer.' });
+      return;
+    }
     if (items.length === 0) {
       res.status(400).json({ error: 'At least one product line item is required.' });
       return;
@@ -257,7 +265,7 @@ export function registerSalesAndHarvestRoutes(app: Express): void {
 
     try {
       const createdSale = await runInTransaction(async (db) => {
-        const settings = await db.prepare('SELECT * FROM nursery_settings WHERE nursery_id = ? ORDER BY id ASC LIMIT 1').get(nurseryId) as {
+        const settings = await db.prepare('SELECT * FROM nursery_settings WHERE nursery_id = ? ORDER BY id ASC LIMIT 1 FOR UPDATE').get(nurseryId) as {
           invoice_prefix: string;
           next_invoice_number: number;
           reminder_days_before: number;
@@ -302,6 +310,8 @@ export function registerSalesAndHarvestRoutes(app: Express): void {
           source: string;
           quantity: number;
           unit: string;
+          entered_quantity: number;
+          entered_unit: string;
           unit_cost: number;
           selling_price: number;
           discount: number;
@@ -320,20 +330,29 @@ export function registerSalesAndHarvestRoutes(app: Express): void {
 
         for (const raw of items) {
           const productId = toNum(raw.product_id);
-          const reqQty = toNum(raw.quantity);
+          const enteredQty = toNum(raw.quantity);
           const requestedSource = toStr(raw.source); // 'PURCHASED' | 'NURSERY_PRODUCED' | ''
           const explicitBatchId = toNum(raw.inventory_batch_id);
           const sellingPrice = Math.max(0, toNum(raw.selling_price));
           const lineDiscount = Math.max(0, toNum(raw.discount));
           const taxPercent = Math.max(0, toNum(raw.tax_percent));
 
-          if (!productId || reqQty <= 0) {
+          if (!productId || enteredQty <= 0) {
             throw new Error('Each billing item needs a product and positive quantity.');
           }
           const prod = await db.prepare('SELECT id, name, unit, product_type FROM products WHERE id = ? AND nursery_id = ?').get(productId, req.user!.nurseryId) as
             | { id: number; name: string; unit: string; product_type: string }
             | undefined;
           if (!prod) throw new Error('Selected product not found.');
+          assertDiscountWithinAmount(
+            lineDiscount,
+            enteredQty * sellingPrice,
+            'Line discount cannot exceed the item value.'
+          );
+          const enteredUnit = toStr(raw.unit) || prod.unit;
+          const unitFactor = await getUnitFactor(db, nurseryId, enteredUnit, prod.unit);
+          const reqQty = convertUnitQuantity(enteredQty, unitFactor);
+          if (reqQty <= 0) throw new Error('Converted quantity must be greater than zero.');
 
           const needsSource = prod.product_type === 'READY_PLANTS' || prod.product_type === 'SEEDLINGS';
           if (needsSource && !explicitBatchId && !requestedSource) {
@@ -342,7 +361,7 @@ export function registerSalesAndHarvestRoutes(app: Express): void {
 
           if (explicitBatchId > 0) {
             const batch = await db
-              .prepare("SELECT * FROM inventory_batches WHERE id = ? AND product_id = ? AND nursery_id = ? AND status = 'ACTIVE'")
+              .prepare("SELECT * FROM inventory_batches WHERE id = ? AND product_id = ? AND nursery_id = ? AND status = 'ACTIVE' FOR UPDATE")
               .get(explicitBatchId, productId, req.user!.nurseryId) as
               | { id: number; source: string; available_qty: number; unit: string; unit_cost: number }
               | undefined;
@@ -356,7 +375,7 @@ export function registerSalesAndHarvestRoutes(app: Express): void {
             }
             batchRemainingMap.set(batch.id, Number((rem - reqQty).toFixed(4)));
 
-            const gross = reqQty * sellingPrice;
+            const gross = enteredQty * sellingPrice;
             const taxable = Math.max(0, gross - lineDiscount);
             const tAmt = Number(((taxable * taxPercent) / 100).toFixed(2));
             const lineTotal = Number((taxable + tAmt).toFixed(2));
@@ -369,6 +388,8 @@ export function registerSalesAndHarvestRoutes(app: Express): void {
               source: batch.source,
               quantity: reqQty,
               unit: batch.unit,
+              entered_quantity: enteredQty,
+              entered_unit: enteredUnit,
               unit_cost: batch.unit_cost,
               selling_price: sellingPrice,
               discount: lineDiscount,
@@ -385,7 +406,7 @@ export function registerSalesAndHarvestRoutes(app: Express): void {
               q += ' AND source = ?';
               p.push(requestedSource);
             }
-            q += ' ORDER BY batch_date ASC, id ASC';
+            q += ' ORDER BY batch_date ASC, id ASC FOR UPDATE';
             const batches = await db.prepare(q).all(...p) as Array<{
               id: number;
               source: string;
@@ -412,7 +433,8 @@ export function registerSalesAndHarvestRoutes(app: Express): void {
 
               const proportion = take / reqQty;
               const partDisc = Number((lineDiscount * proportion).toFixed(2));
-              const taxable = Math.max(0, take * sellingPrice - partDisc);
+              const enteredTake = convertUnitQuantity(enteredQty * proportion, 1);
+              const taxable = Math.max(0, enteredTake * sellingPrice - partDisc);
               const tAmt = Number(((taxable * taxPercent) / 100).toFixed(2));
               const lineTotal = Number((taxable + tAmt).toFixed(2));
               const cogs = Number((take * bt.unit_cost).toFixed(2));
@@ -425,6 +447,8 @@ export function registerSalesAndHarvestRoutes(app: Express): void {
                 source: bt.source,
                 quantity: take,
                 unit: bt.unit,
+                entered_quantity: enteredTake,
+                entered_unit: enteredUnit,
                 unit_cost: bt.unit_cost,
                 selling_price: sellingPrice,
                 discount: partDisc,
@@ -437,6 +461,11 @@ export function registerSalesAndHarvestRoutes(app: Express): void {
           }
         }
 
+        assertDiscountWithinAmount(
+          globalDiscount,
+          subtotal + totalTax,
+          'Bill discount cannot exceed the invoice amount.'
+        );
         const totalAmount = Math.max(0, Number((subtotal + totalTax - globalDiscount).toFixed(2)));
         const paidAmount = Math.min(totalAmount, paidAmountInput);
         const pendingAmount = Math.max(0, Number((totalAmount - paidAmount).toFixed(2)));
@@ -453,8 +482,8 @@ export function registerSalesAndHarvestRoutes(app: Express): void {
 
         const sRes = await db
           .prepare(
-            `INSERT INTO sales (nursery_id, invoice_number, invoice_date, farmer_id, subtotal, discount_amount, tax_amount, total_amount, paid_amount, pending_amount, payment_status, notes, created_by)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            `INSERT INTO sales (nursery_id, invoice_number, invoice_date, farmer_id, subtotal, discount_amount, tax_amount, total_amount, paid_amount, pending_amount, payment_status, vehicle_number, notes, created_by)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           )
           .run(
               req.user!.nurseryId,
@@ -468,6 +497,7 @@ export function registerSalesAndHarvestRoutes(app: Express): void {
             paidAmount,
             pendingAmount,
             paymentStatus,
+            vehicleNumber,
             toStr(b.notes),
             (req.user?.id || null)
           );
@@ -476,8 +506,8 @@ export function registerSalesAndHarvestRoutes(app: Express): void {
         // 3. Insert sale items, deduct batch stock, log stock_transactions
         for (const line of resolvedLines) {
           await db.prepare(
-            `INSERT INTO sale_items (nursery_id, sale_id, product_id, inventory_batch_id, source, quantity, unit, unit_cost, selling_price, discount, tax_percent, tax_amount, line_total, cogs_total)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            `INSERT INTO sale_items (nursery_id, sale_id, product_id, inventory_batch_id, source, quantity, unit, entered_quantity, entered_unit, unit_cost, selling_price, discount, tax_percent, tax_amount, line_total, cogs_total)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           ).run(
             req.user!.nurseryId,
             saleId,
@@ -486,6 +516,8 @@ export function registerSalesAndHarvestRoutes(app: Express): void {
             line.source,
             line.quantity,
             line.unit,
+            line.entered_quantity,
+            line.entered_unit,
             line.unit_cost,
             line.selling_price,
             line.discount,
@@ -599,26 +631,56 @@ export function registerSalesAndHarvestRoutes(app: Express): void {
     const paymentMode = toStr(req.body?.payment_mode) || 'Cash';
     const referenceNo = toStr(req.body?.reference_no);
     const notes = toStr(req.body?.notes);
+    const idempotencyKey = toStr(req.body?.idempotency_key);
 
-    if (amount <= 0) {
-      res.status(400).json({ error: 'Payment amount must be positive.' });
+    if (!Number.isInteger(saleId) || saleId <= 0 || !Number.isFinite(amount) || amount <= 0 ||
+      !isValidIdempotencyKey(idempotencyKey)) {
+      res.status(400).json({ error: 'Provide a valid invoice, positive payment amount, and idempotency key.' });
       return;
     }
 
     try {
       const updated = await runInTransaction(async (db) => {
-        const sale = await db.prepare('SELECT * FROM sales WHERE id = ? AND nursery_id = ?').get(saleId, req.user!.nurseryId) as
+        const sale = await db.prepare('SELECT * FROM sales WHERE id = ? AND nursery_id = ? FOR UPDATE').get(saleId, req.user!.nurseryId) as
           | { id: number; farmer_id: number; invoice_number: string; total_amount: number; paid_amount: number; pending_amount: number; payment_status: string }
           | undefined;
         if (!sale) throw new Error('Invoice not found.');
+        const existing = await db.prepare(
+          `SELECT payment_code, sale_id, payment_date, amount, payment_mode, reference_no
+           FROM payments WHERE nursery_id = ? AND idempotency_key = ? FOR UPDATE`
+        ).get<{
+          payment_code: string;
+          sale_id: number;
+          payment_date: string;
+          amount: number;
+          payment_mode: string;
+          reference_no: string;
+        }>(req.user!.nurseryId, idempotencyKey);
+        if (existing) {
+          if (Number(existing.sale_id) !== saleId || Number(existing.amount) !== amount ||
+            existing.payment_date !== paymentDate || existing.payment_mode !== paymentMode ||
+            existing.reference_no !== referenceNo) {
+            throw new Error('This idempotency key was already used for a different payment.');
+          }
+          return {
+            payment_code: existing.payment_code,
+            paid_amount: sale.paid_amount,
+            pending_amount: sale.pending_amount,
+            payment_status: sale.payment_status,
+            duplicate: true,
+          };
+        }
         if (sale.payment_status === 'CANCELLED') throw new Error('Cannot record payment for a cancelled invoice.');
-        if (amount > sale.pending_amount + 0.01) throw new Error('Payment exceeds pending balance.');
+        if (amount > sale.pending_amount) throw new Error('Payment exceeds pending balance.');
 
         const payCode = await nextCode('PAY', 'payments', 'payment_code');
         await db.prepare(
-          `INSERT INTO payments (nursery_id, payment_code, sale_id, farmer_id, payment_date, amount, payment_mode, reference_no, notes, created_by)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        ).run(req.user!.nurseryId, payCode, saleId, sale.farmer_id, paymentDate, amount, paymentMode, referenceNo, notes, (req.user?.id || null));
+          `INSERT INTO payments
+            (nursery_id, payment_code, sale_id, farmer_id, payment_date, amount, payment_mode,
+             idempotency_key, reference_no, notes, created_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(req.user!.nurseryId, payCode, saleId, sale.farmer_id, paymentDate, amount, paymentMode,
+          idempotencyKey, referenceNo, notes, (req.user?.id || null));
 
         const newPaid = Number((sale.paid_amount + amount).toFixed(2));
         const newPending = Math.max(0, Number((sale.total_amount - newPaid).toFixed(2)));
@@ -631,9 +693,9 @@ export function registerSalesAndHarvestRoutes(app: Express): void {
           req.user!.nurseryId
         );
         await logAudit((req.user?.id || null), 'PAYMENT', 'sale', saleId, `Collected ₹${amount} on ${sale.invoice_number}`);
-        return { payment_code: payCode, paid_amount: newPaid, pending_amount: newPending, payment_status: newStatus };
+        return { payment_code: payCode, paid_amount: newPaid, pending_amount: newPending, payment_status: newStatus, duplicate: false };
       });
-      res.status(201).json(updated);
+      res.status(updated.duplicate ? 200 : 201).json(updated);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Payment recording failed.' });
     }
@@ -756,19 +818,33 @@ export function registerSalesAndHarvestRoutes(app: Express): void {
 
     try {
       const created = await runInTransaction(async (db) => {
-        const sale = await db.prepare('SELECT * FROM sales WHERE id = ? AND nursery_id = ?').get(saleId, req.user!.nurseryId) as
+        const sale = await db.prepare('SELECT * FROM sales WHERE id = ? AND nursery_id = ? FOR UPDATE').get(saleId, req.user!.nurseryId) as
           | { id: number; farmer_id: number; invoice_number: string; total_amount: number; paid_amount: number; pending_amount: number }
           | undefined;
         const saleItem = await db
           .prepare('SELECT * FROM sale_items WHERE sale_id = ? AND product_id = ? AND inventory_batch_id = ? AND nursery_id = ? LIMIT 1')
-          .get(saleId, productId, batchId, req.user!.nurseryId) as { quantity: number; unit: string; unit_cost: number; source: string } | undefined;
-        const batch = await db.prepare('SELECT * FROM inventory_batches WHERE id = ? AND product_id = ? AND nursery_id = ?').get(batchId, productId, req.user!.nurseryId) as
+          .get(saleId, productId, batchId, req.user!.nurseryId) as { quantity: number; line_total: number; unit: string; unit_cost: number; source: string } | undefined;
+        const batch = await db.prepare('SELECT * FROM inventory_batches WHERE id = ? AND product_id = ? AND nursery_id = ? FOR UPDATE').get(batchId, productId, req.user!.nurseryId) as
           | { id: number; available_qty: number; damaged_qty: number; unit: string; unit_cost: number; source: string }
           | undefined;
         const product = await db.prepare('SELECT id FROM products WHERE id = ? AND nursery_id = ?').get(productId, req.user!.nurseryId);
 
         if (!sale || !saleItem || !batch || !product) throw new Error('Original invoice item or batch not found.');
-        if (quantity > saleItem.quantity + 0.0001) throw new Error('Return quantity exceeds quantity sold on this invoice.');
+        const previousReturns = await db.prepare(
+          `SELECT COALESCE(SUM(quantity), 0) AS quantity,
+                  COALESCE(SUM(refund_amount), 0) AS refund_amount
+           FROM sales_returns
+           WHERE nursery_id = ? AND sale_id = ? AND product_id = ? AND inventory_batch_id = ?`
+        ).get(req.user!.nurseryId, saleId, productId, batchId) as { quantity: number; refund_amount: number };
+        assertSalesReturnWithinBalance({
+          requestedQuantity: quantity,
+          previouslyReturnedQuantity: Number(previousReturns.quantity),
+          soldQuantity: Number(saleItem.quantity),
+          refundAmount,
+          previouslyRefundedAmount: Number(previousReturns.refund_amount),
+          saleItemTotal: Number(saleItem.line_total),
+          remainingInvoiceTotal: Number(sale.total_amount),
+        });
 
         const condition = damagedQty === 0 ? 'HEALTHY' : acceptedQty === 0 ? 'DAMAGED' : 'PARTIAL';
         const returnNumber = await nextCode('SRET', 'sales_returns', 'return_number');

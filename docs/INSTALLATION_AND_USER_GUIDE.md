@@ -29,6 +29,8 @@ Set `DB_HOST`, `DB_PORT`, `DB_DATABASE`, `DB_USERNAME`, `DB_PASSWORD`, and
 from these environment variables; never expose this bootstrap configuration to
 nursery users. Copy `.env.example` to `.env` for local development and keep secrets
 out of source control and installers.
+Passwords set for newly created nursery accounts and password changes must also be
+at least 12 characters.
 
 To create the schema manually, run from the project directory:
 
@@ -83,12 +85,14 @@ database, separate from the ERP tables.
 On a Windows 10/11 x64 machine (or Linux with Wine + NSIS `makensis` installed):
 
 ```bash
-npm install
-npm install --save-dev electron electron-builder
+npm ci
 npm run dist:win
 ```
 
 Output installer: `release/MyNursery-Setup.exe`
+
+For local desktop development, run `npm run electron:start`; the pre-start
+script installs the matching Electron runtime when it is missing.
 
 *(Optional for commercial Windows SmartScreen trust: configure a Windows Authenticode
 code-signing certificate via `CSC_LINK` and `CSC_KEY_PASSWORD` before building.)*

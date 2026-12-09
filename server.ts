@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseTrustProxyHops } from './server/config.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -19,7 +20,7 @@ async function startServer() {
   let backupTimer: NodeJS.Timeout | undefined;
   let closeDatabase: (() => Promise<void>) | undefined;
 
-  app.set('trust proxy', 1);
+  app.set('trust proxy', parseTrustProxyHops(process.env.TRUST_PROXY_HOPS));
   const allowedOrigins = new Set(
     (process.env.CORS_ORIGINS || '').split(',').map((origin) => origin.trim()).filter(Boolean)
   );
@@ -133,6 +134,10 @@ async function startServer() {
       { registerMasterAndPurchaseRoutes },
       { registerProductionAndLabourRoutes },
       { registerSalesAndHarvestRoutes },
+      { registerUnitsAndBookingsRoutes },
+      { registerTaskRoutes },
+      { registerHrRoutes },
+      { registerSeedPacketRoutes },
       { registerDashboardReportsSettingsRoutes },
     ] = await Promise.all([
       import('./server/backup.ts'),
@@ -143,6 +148,10 @@ async function startServer() {
       import('./server/routes/masterAndPurchase.ts'),
       import('./server/routes/productionAndLabour.ts'),
       import('./server/routes/salesAndHarvest.ts'),
+      import('./server/routes/unitsAndBookings.ts'),
+      import('./server/routes/tasks.ts'),
+      import('./server/routes/hr.ts'),
+      import('./server/routes/seedPackets.ts'),
       import('./server/routes/dashboardReportsSettings.ts'),
     ]);
 
@@ -158,6 +167,10 @@ async function startServer() {
     registerMasterAndPurchaseRoutes(app);
     registerProductionAndLabourRoutes(app);
     registerSalesAndHarvestRoutes(app);
+    registerUnitsAndBookingsRoutes(app);
+    registerTaskRoutes(app);
+    registerHrRoutes(app);
+    registerSeedPacketRoutes(app);
     registerDashboardReportsSettingsRoutes(app);
 
     app.use('/api', (_req, res) => {
@@ -170,7 +183,7 @@ async function startServer() {
       const vite = await createViteServer({
         server: {
           middlewareMode: true,
-          hmr: disableHmr ? false : { server: httpServer },
+          hmr: disableHmr ? false : true,
           ws: disableHmr ? false : undefined,
           watch: disableHmr ? null : {},
         },

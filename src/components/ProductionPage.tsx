@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Sprout, ArrowRight, RotateCcw, Eye } from 'lucide-react';
 import { apiFetch, formatDate, formatINR, formatNumber, todayISO } from '../lib/api.ts';
+import { getUnitFactor, getUnitOptions } from '../lib/unitConversions.ts';
+import type { UnitConversionRule } from '../lib/unitConversions.ts';
 import { getStatusLabel, tr, type Lang } from '../i18n/translations.ts';
 import type { InventoryBatch, Product } from './StockAndProductsPage.tsx';
 
@@ -42,6 +44,12 @@ interface ProductionBatch {
   ready_available_qty: number | null;
 }
 
+interface TrayCapacityMapping {
+  tray_product_id: number;
+  plant_product_id: number;
+  capacity: number;
+}
+
 const STAGES = [
   'Planned',
   'Sowing Started',
@@ -64,13 +72,13 @@ export const ProductionPage: React.FC<{
   const [batches, setBatches] = useState<ProductionBatch[]>([]);
   const [stockBatches, setStockBatches] = useState<InventoryBatch[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
+  const [trayCapacities, setTrayCapacities] = useState<TrayCapacityMapping[]>([]);
   const [stageFilter, setStageFilter] = useState('');
 
   // Sowing Form
   const [sowingForm, setSowingForm] = useState({
     sowing_date: todayISO(),
     seed_batch_id: 0,
-    seed_qty_used: 0,
     crop_name: '',
     variety: '',
     target_product_id: 0,
@@ -83,7 +91,8 @@ export const ProductionPage: React.FC<{
     responsible_person: '',
     notes: '',
   });
-  const [sowingMaterials, setSowingMaterials] = useState<Array<{ inventory_batch_id: number; quantity_used: number }>>([]);
+  const [sowingMaterials, setSowingMaterials] = useState<Array<{ inventory_batch_id: number; quantity_used: number; unit: string }>>([]);
+  const [unitConversions, setUnitConversions] = useState<UnitConversionRule[]>([]);
   const [submitting, setSubmitting] = useState(false);
 
   // Batch Detail Modal
@@ -106,7 +115,7 @@ export const ProductionPage: React.FC<{
     responsible_person: '',
     notes: '',
   });
-  const [extraConsume, setExtraConsume] = useState({ inventory_batch_id: 0, quantity_used: 0, notes: '' });
+  const [extraConsume, setExtraConsume] = useState({ inventory_batch_id: 0, quantity_used: 0, unit: '', notes: '' });
   const [transferForm, setTransferForm] = useState({
     final_ready_qty: 0,
     selling_price: 0,
@@ -116,16 +125,20 @@ export const ProductionPage: React.FC<{
 
   const loadAll = async () => {
     try {
-      const [pbRes, sbRes, prRes] = await Promise.all([
+      const [pbRes, sbRes, prRes, capacityRes, conversionRes] = await Promise.all([
         apiFetch<{ batches: ProductionBatch[] }>(
           `/api/production/batches${stageFilter ? `?stage=${encodeURIComponent(stageFilter)}` : ''}`
         ),
         apiFetch<{ batches: InventoryBatch[] }>('/api/stock/batches'),
         apiFetch<{ products: Product[] }>('/api/products?active=1'),
+        apiFetch<{ mappings: TrayCapacityMapping[] }>('/api/tray-capacities'),
+        apiFetch<{ conversions: UnitConversionRule[] }>('/api/unit-conversions'),
       ]);
       setBatches(pbRes.batches);
       setStockBatches(sbRes.batches);
       setProducts(prRes.products);
+      setTrayCapacities(capacityRes.mappings);
+      setUnitConversions(conversionRes.conversions);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to load production data');
     }
@@ -135,13 +148,35 @@ export const ProductionPage: React.FC<{
     loadAll();
   }, [subView, stageFilter]);
 
-  const seedBatches = stockBatches.filter((b) => b.product_type === 'SEEDS' && b.available_qty > 0);
+  const seedBatches = stockBatches.filter(
+    (b) => b.product_type === 'SEEDS' && b.available_qty > 0 && b.seed_packet_lot_id
+  );
   const trayBatches = stockBatches.filter((b) => b.product_type === 'TRAYS_CONTAINERS' && b.available_qty > 0);
+  const unitFactor = (fromUnit: string, toUnit: string) => getUnitFactor(unitConversions, fromUnit, toUnit);
   const materialBatches = stockBatches.filter(
     (b) => ['GROWING_MATERIALS', 'FERTILIZERS', 'CHEMICALS', 'OTHER_MATERIALS'].includes(b.product_type) && b.available_qty > 0
   );
+  const selectedExtraBatch = materialBatches.find((batch) => batch.id === extraConsume.inventory_batch_id);
+  const extraUnitFactor = selectedExtraBatch
+    ? unitFactor(extraConsume.unit || selectedExtraBatch.unit, selectedExtraBatch.unit) ?? 1
+    : 1;
   const plantTargetProducts = products.filter((p) => p.product_type === 'SEEDLINGS' || p.product_type === 'READY_PLANTS');
   const readyPlantBatches = stockBatches.filter((b) => b.product_type === 'READY_PLANTS' || b.product_type === 'SEEDLINGS');
+  const selectedSeedBatch = seedBatches.find((batch) => batch.id === sowingForm.seed_batch_id);
+  const totalSeedsRequired = sowingForm.tray_count * sowingForm.seeds_per_tray;
+  const seedWeightRequiredGrams = selectedSeedBatch?.seed_packet_weight_g && selectedSeedBatch.seeds_per_packet
+    ? Number((totalSeedsRequired * selectedSeedBatch.seed_packet_weight_g / selectedSeedBatch.seeds_per_packet).toFixed(8))
+    : 0;
+  const availableSeedCount = selectedSeedBatch?.seed_packet_weight_g && selectedSeedBatch.seeds_per_packet
+    ? Math.floor(selectedSeedBatch.available_qty / selectedSeedBatch.seed_packet_weight_g * selectedSeedBatch.seeds_per_packet)
+    : 0;
+  const getMappedTrayCapacity = (trayBatchId: number, targetProductId: number) => {
+    const trayBatch = trayBatches.find((batch) => batch.id === trayBatchId);
+    if (!trayBatch || !targetProductId) return undefined;
+    return trayCapacities.find(
+      (mapping) => mapping.tray_product_id === trayBatch.product_id && mapping.plant_product_id === targetProductId
+    )?.capacity;
+  };
 
   const openDetail = async (id: number) => {
     try {
@@ -165,7 +200,7 @@ export const ProductionPage: React.FC<{
         notes: '',
       });
       setTransferForm({
-        final_ready_qty: res.batch.healthy_qty || res.batch.germinated_qty || 0,
+        final_ready_qty: res.batch.healthy_qty,
         selling_price: 0,
         storage_location: '',
         ready_date: todayISO(),
@@ -177,13 +212,17 @@ export const ProductionPage: React.FC<{
 
   const handleCreateSowing = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!selectedSeedBatch || !Number.isSafeInteger(sowingForm.tray_count) || sowingForm.tray_count <= 0
+      || !Number.isSafeInteger(sowingForm.seeds_per_tray) || sowingForm.seeds_per_tray <= 0) {
+      notify('error', 'Select packet-based seed stock and enter positive whole tray and seed counts.');
+      return;
+    }
     setSubmitting(true);
     try {
       const res = await apiFetch<{ batch: { id: number; batch_code: string } }>('/api/production/batches', {
         method: 'POST',
         body: JSON.stringify({
           ...sowingForm,
-          total_seeds_used: sowingForm.tray_count * sowingForm.seeds_per_tray,
           materials: sowingMaterials.filter((m) => m.inventory_batch_id > 0 && m.quantity_used > 0),
         }),
       });
@@ -222,7 +261,7 @@ export const ProductionPage: React.FC<{
         body: JSON.stringify(extraConsume),
       });
       notify('success', lang === 'mr' ? 'साहित्य वापर नोंदवला.' : 'Material consumption recorded.');
-      setExtraConsume({ inventory_batch_id: 0, quantity_used: 0, notes: '' });
+      setExtraConsume({ inventory_batch_id: 0, quantity_used: 0, unit: '', notes: '' });
       await openDetail(detail.batch.id);
       loadAll();
     } catch (err) {
@@ -347,22 +386,25 @@ export const ProductionPage: React.FC<{
                 <option value={0}>-- {lang === 'mr' ? 'बियाणे साठा बॅच' : 'Select Seed Stock Batch'} --</option>
                 {seedBatches.map((b) => (
                   <option key={b.id} value={b.id}>
-                    {b.product_name} ({b.batch_code}) · Avail: {b.available_qty} {b.unit}
+                    {b.product_name} ({b.batch_code}) · {formatNumber(b.available_qty)} g · {formatNumber(
+                      Math.floor((b.available_qty / (b.seed_packet_weight_g ?? 1)) * (b.seeds_per_packet ?? 0))
+                    )} seeds
                   </option>
                 ))}
               </select>
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">{lang === 'mr' ? 'वापरलेले बियाणे प्रमाण *' : 'Seed Quantity Used *'}</label>
-              <input
-                type="number"
-                step="0.01"
-                min="0.01"
-                required
-                value={sowingForm.seed_qty_used || ''}
-                onChange={(e) => setSowingForm({ ...sowingForm, seed_qty_used: Math.max(0, Number(e.target.value)) })}
-                className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm font-mono"
-              />
+              <div className="h-full rounded-lg border border-green-200 bg-green-50 p-3">
+                <p className="text-xs font-semibold text-green-900">
+                  {lang === 'mr' ? 'स्वयंचलित बियाणे गणना' : 'Calculated Seed Consumption'}
+                </p>
+                <p className="mt-2 text-sm text-green-900">
+                  {formatNumber(totalSeedsRequired)} seeds · {formatNumber(seedWeightRequiredGrams)} g
+                </p>
+                <p className="mt-1 text-[11px] text-green-800">
+                  {lang === 'mr' ? 'उपलब्ध बिया:' : 'Available seeds:'} {formatNumber(availableSeedCount)}
+                </p>
+              </div>
             </div>
 
             <div>
@@ -392,7 +434,15 @@ export const ProductionPage: React.FC<{
               <select
                 required
                 value={sowingForm.target_product_id}
-                onChange={(e) => setSowingForm({ ...sowingForm, target_product_id: Number(e.target.value) })}
+                onChange={(e) => {
+                  const targetProductId = Number(e.target.value);
+                  const mappedCapacity = getMappedTrayCapacity(sowingForm.tray_batch_id, targetProductId);
+                  setSowingForm({
+                    ...sowingForm,
+                    target_product_id: targetProductId,
+                    ...(mappedCapacity !== undefined ? { seeds_per_tray: mappedCapacity } : {}),
+                  });
+                }}
                 className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm bg-white"
               >
                 <option value={0}>-- Select Target Plant/Seedling --</option>
@@ -408,7 +458,15 @@ export const ProductionPage: React.FC<{
               <label className="block text-xs font-medium text-slate-700 mb-1">{lang === 'mr' ? 'ट्रे बॅच (ऐच्छिक)' : 'Tray Batch (Optional)'}</label>
               <select
                 value={sowingForm.tray_batch_id}
-                onChange={(e) => setSowingForm({ ...sowingForm, tray_batch_id: Number(e.target.value) })}
+                onChange={(e) => {
+                  const trayBatchId = Number(e.target.value);
+                  const mappedCapacity = getMappedTrayCapacity(trayBatchId, sowingForm.target_product_id);
+                  setSowingForm({
+                    ...sowingForm,
+                    tray_batch_id: trayBatchId,
+                    ...(mappedCapacity !== undefined ? { seeds_per_tray: mappedCapacity } : {}),
+                  });
+                }}
                 className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm bg-white"
               >
                 <option value={0}>-- No Tray / Bed Sowing --</option>
@@ -423,7 +481,10 @@ export const ProductionPage: React.FC<{
               <label className="block text-xs font-medium text-slate-700 mb-1">{lang === 'mr' ? 'ट्रे संख्या' : 'Number of Trays'}</label>
               <input
                 type="number"
-                min="0"
+                min="1"
+                max={detail?.batch.healthy_qty}
+                step="1"
+                required
                 value={sowingForm.tray_count || ''}
                 onChange={(e) => setSowingForm({ ...sowingForm, tray_count: Math.max(0, Number(e.target.value)) })}
                 className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm font-mono"
@@ -431,15 +492,22 @@ export const ProductionPage: React.FC<{
             </div>
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">
-                {lang === 'mr' ? 'प्रत्येक ट्रे मधील बिया' : 'Seeds Per Tray'} (Total: {sowingForm.tray_count * sowingForm.seeds_per_tray})
+                {lang === 'mr' ? 'प्रत्येक ट्रे मधील बिया' : 'Seeds Per Tray'} (Total: {formatNumber(totalSeedsRequired)})
               </label>
               <input
                 type="number"
-                min="0"
+                min="1"
+                step="1"
+                required
                 value={sowingForm.seeds_per_tray || ''}
                 onChange={(e) => setSowingForm({ ...sowingForm, seeds_per_tray: Math.max(0, Number(e.target.value)) })}
                 className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm font-mono"
               />
+              {getMappedTrayCapacity(sowingForm.tray_batch_id, sowingForm.target_product_id) !== undefined && (
+                <p className="mt-1 text-[11px] text-green-700">
+                  {lang === 'mr' ? 'ट्रे क्षमता मॅपिंगमधून भरले.' : 'Prefilled from the tray capacity mapping; you can adjust it.'}
+                </p>
+              )}
             </div>
 
             <div>
@@ -479,19 +547,21 @@ export const ProductionPage: React.FC<{
               </span>
               <button
                 type="button"
-                onClick={() => setSowingMaterials([...sowingMaterials, { inventory_batch_id: 0, quantity_used: 0 }])}
+                onClick={() => setSowingMaterials([...sowingMaterials, { inventory_batch_id: 0, quantity_used: 0, unit: '' }])}
                 className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white"
               >
                 + {lang === 'mr' ? 'साहित्य जोडा' : 'Add Material'}
               </button>
             </div>
             {sowingMaterials.map((m, i) => (
-              <div key={i} className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-center">
+              <div key={i} className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-center">
                 <select
                   value={m.inventory_batch_id}
                   onChange={(e) => {
                     const cp = [...sowingMaterials];
-                    cp[i].inventory_batch_id = Number(e.target.value);
+                    const inventoryBatchId = Number(e.target.value);
+                    const selectedBatch = materialBatches.find((batch) => batch.id === inventoryBatchId);
+                    cp[i] = { ...cp[i], inventory_batch_id: inventoryBatchId, unit: selectedBatch?.unit ?? '' };
                     setSowingMaterials(cp);
                   }}
                   className="sm:col-span-2 rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white"
@@ -502,6 +572,21 @@ export const ProductionPage: React.FC<{
                       {mb.product_name} ({mb.batch_code}) · Avail: {mb.available_qty} {mb.unit}
                     </option>
                   ))}
+                </select>
+                <select
+                  disabled={!m.inventory_batch_id}
+                  value={m.unit || materialBatches.find((batch) => batch.id === m.inventory_batch_id)?.unit || ''}
+                  onChange={(e) => {
+                    const cp = [...sowingMaterials];
+                    cp[i] = { ...m, unit: e.target.value };
+                    setSowingMaterials(cp);
+                  }}
+                  className="rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white disabled:bg-slate-100"
+                >
+                  {getUnitOptions(
+                    unitConversions,
+                    materialBatches.find((batch) => batch.id === m.inventory_batch_id)?.unit || ''
+                  ).map((option) => <option key={option.code} value={option.code}>{option.label}</option>)}
                 </select>
                 <input
                   type="number"
@@ -823,7 +908,7 @@ export const ProductionPage: React.FC<{
                         {String(inp.product_name)} <span className="font-mono text-slate-500">({String(inp.batch_code)})</span>
                       </td>
                       <td className="py-1.5 px-2 text-right font-mono">
-                        {String(inp.quantity_used)} {String(inp.unit)}
+                        {formatNumber(Number(inp.entered_quantity) || Number(inp.quantity_used))} {String(inp.entered_unit || inp.unit)}
                       </td>
                       <td className="py-1.5 px-2 text-right font-mono">{formatINR(Number(inp.total_cost))}</td>
                       <td className="py-1.5 px-2">{String(inp.tray_status)}</td>
@@ -844,10 +929,14 @@ export const ProductionPage: React.FC<{
                 </tbody>
               </table>
 
-              <form onSubmit={handleConsumeExtra} className="grid grid-cols-1 sm:grid-cols-4 gap-2 pt-2 border-t border-slate-100">
+              <form onSubmit={handleConsumeExtra} className="grid grid-cols-1 sm:grid-cols-5 gap-2 pt-2 border-t border-slate-100">
                 <select
                   value={extraConsume.inventory_batch_id}
-                  onChange={(e) => setExtraConsume({ ...extraConsume, inventory_batch_id: Number(e.target.value) })}
+                  onChange={(e) => {
+                    const inventoryBatchId = Number(e.target.value);
+                    const batch = materialBatches.find((item) => item.id === inventoryBatchId);
+                    setExtraConsume({ ...extraConsume, inventory_batch_id: inventoryBatchId, unit: batch?.unit ?? '' });
+                  }}
                   className="sm:col-span-2 rounded-lg border border-slate-300 px-2.5 py-2 text-xs bg-white"
                 >
                   <option value={0}>+ Add Fertilizer / Chemical / Media Consumption...</option>
@@ -857,10 +946,20 @@ export const ProductionPage: React.FC<{
                     </option>
                   ))}
                 </select>
+                <select
+                  disabled={!selectedExtraBatch}
+                  value={extraConsume.unit || selectedExtraBatch?.unit || ''}
+                  onChange={(e) => setExtraConsume({ ...extraConsume, unit: e.target.value })}
+                  className="rounded-lg border border-slate-300 px-2.5 py-2 text-xs bg-white disabled:bg-slate-100"
+                >
+                  {getUnitOptions(unitConversions, selectedExtraBatch?.unit || '')
+                    .map((option) => <option key={option.code} value={option.code}>{option.label}</option>)}
+                </select>
                 <input
                   type="number"
                   step="0.01"
                   min="0.01"
+                  max={selectedExtraBatch ? selectedExtraBatch.available_qty / extraUnitFactor : undefined}
                   placeholder="Qty"
                   value={extraConsume.quantity_used || ''}
                   onChange={(e) => setExtraConsume({ ...extraConsume, quantity_used: Number(e.target.value) })}

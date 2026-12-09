@@ -294,7 +294,7 @@ function createSplashWindow() {
 }
 
 function createMainWindow() {
-  const localOrigin = `http://127.0.0.1:${backendPort}`;
+  const localOrigin = new URL(`http://127.0.0.1:${backendPort}`).origin;
 
   mainWindow = new BrowserWindow({
     width: 1320,
@@ -317,15 +317,26 @@ function createMainWindow() {
 
   // Restrict window navigation strictly to our local ephemeral loopback server
   mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
-    if (!targetUrl.startsWith(localOrigin)) {
+    let targetOrigin = '';
+    try {
+      targetOrigin = new URL(targetUrl).origin;
+    } catch {
+      // Invalid navigation targets are denied.
+    }
+    if (targetOrigin !== localOrigin) {
       event.preventDefault();
     }
   });
 
   // Deny arbitrary popup windows
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith('https://')) {
-      shell.openExternal(url).catch(() => {});
+    try {
+      const target = new URL(url);
+      if (target.protocol === 'https:') {
+        shell.openExternal(target.href).catch(() => {});
+      }
+    } catch {
+      // Invalid popup targets are denied.
     }
     return { action: 'deny' };
   });

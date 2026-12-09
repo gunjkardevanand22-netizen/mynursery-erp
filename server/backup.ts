@@ -44,40 +44,6 @@ const REQUIRED_TABLES = [
   'farmers',
 ];
 
-const TENANT_TABLES = new Set([
-  'users',
-  'nursery_settings',
-  'categories',
-  'products',
-  'suppliers',
-  'purchases',
-  'inventory_batches',
-  'purchase_items',
-  'purchase_payments',
-  'purchase_returns',
-  'stock_transactions',
-  'stock_adjustments',
-  'production_batches',
-  'production_inputs',
-  'batch_activities',
-  'labour',
-  'labour_entries',
-  'labour_payments',
-  'expense_categories',
-  'expenses',
-  'farmers',
-  'sales',
-  'sale_items',
-  'payments',
-  'sales_returns',
-  'farmer_crops',
-  'reminders',
-  'follow_up_logs',
-  'notifications',
-  'audit_logs',
-  'backups',
-]);
-
 const RETENTION_LIMITS: Partial<Record<BackupType, number>> = {
   DAILY_AUTO: 14,
   PRE_MIGRATION: 10,
@@ -171,7 +137,7 @@ export async function validateBackupFile(filePath: string, nurseryId?: number): 
       nurseryId !== undefined &&
       Object.entries(document.tables).some(
         ([table, rows]) =>
-          !TENANT_TABLES.has(table) ||
+          Boolean(table) &&
           rows.some((row) => Number(row.nursery_id) !== nurseryId)
       )
     ) {
@@ -227,7 +193,7 @@ async function createBackupDocument(nurseryId?: number): Promise<BackupDocument>
   return runInTransaction(async (db) => {
     const tableRows = await db
       .prepare(
-        `SELECT table_name FROM information_schema.tables
+        `SELECT table_name AS table_name FROM information_schema.tables
          WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'
          ORDER BY table_name`
       )
@@ -252,7 +218,7 @@ async function createBackupDocument(nurseryId?: number): Promise<BackupDocument>
     }
     return {
       format: 'my-nursery-mysql-backup-v1',
-      database: process.env.DB_NAME || process.env.DB_DATABASE || '',
+      database: process.env.DB_DATABASE || '',
       nurseryId: nurseryId ?? null,
       createdAt: new Date().toISOString(),
       tables,
@@ -382,13 +348,14 @@ export async function restoreVerifiedBackup(
   const { document } = parseBackupFile(resolved.fullPath);
   const currentTables = await getDb()
     .prepare(
-      `SELECT table_name FROM information_schema.tables
+      `SELECT table_name AS table_name FROM information_schema.tables
        WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'`
     )
     .all<{ table_name: string }>();
   const allowedTables = new Set(currentTables.map((row) => row.table_name).filter(isApplicationTable));
   const tables = Object.keys(document.tables).filter((table) =>
-    allowedTables.has(table) && (nurseryId === undefined || TENANT_TABLES.has(table))
+    allowedTables.has(table) &&
+    (nurseryId === undefined || document.tables[table].every((row) => Number(row.nursery_id) === nurseryId))
   );
 
   await runInTransaction(async (db) => {
@@ -422,7 +389,7 @@ export async function restoreVerifiedBackup(
   await getDb()
     .prepare(
       `INSERT IGNORE INTO backups (nursery_id, filename, size_bytes, backup_type, sha256, verified, notes, created_by)
-       VALUES (?, ?, 'PRE_RESTORE', ?, 1, ?, ?)`
+       VALUES (?, ?, ?, 'PRE_RESTORE', ?, 1, ?, ?)`
     )
     .run(
       nurseryId ?? null,

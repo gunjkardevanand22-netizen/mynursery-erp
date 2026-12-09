@@ -2,6 +2,7 @@ import type { Express, Response } from 'express';
 import fs from 'node:fs';
 import { getCustomerId, getDataDir, getDb, isDesktopMode, todayISO } from '../db.ts';
 import { hashPassword, requireNurseryAdmin, requireTenantAuth, verifyPassword, type AuthenticatedRequest } from '../auth.ts';
+import { hasValidPasswordLength } from '../passwordPolicy.ts';
 import {
   createVerifiedBackup,
   getBackupDir,
@@ -288,6 +289,37 @@ export function registerDashboardReportsSettingsRoutes(app: Express): void {
           .prepare("SELECT COUNT(*) AS c FROM reminders WHERE nursery_id = ? AND status IN ('PENDING','RESCHEDULED') AND reminder_date >= ?")
           .get(nurseryId, today) as { c: number }
       ).c,
+      today_collections: (
+        await db.prepare(
+          `SELECT
+            COALESCE((SELECT SUM(amount) FROM payments
+              WHERE nursery_id = ? AND payment_date = ? AND notes NOT LIKE 'Applied booking advance %'), 0)
+            + COALESCE((SELECT SUM(amount) FROM booking_payments
+              WHERE nursery_id = ? AND payment_date = ?), 0)
+            - COALESCE((SELECT SUM(amount) FROM booking_refunds
+              WHERE nursery_id = ? AND refund_date = ?), 0) AS v`
+        ).get(nurseryId, today, nurseryId, today, nurseryId, today) as { v: number }
+      ).v,
+      pending_bookings: (
+        await db.prepare("SELECT COUNT(*) AS c FROM bookings WHERE nursery_id = ? AND status NOT IN ('COMPLETED','DELIVERED','CANCELLED','EXPIRED')")
+          .get(nurseryId) as { c: number }
+      ).c,
+      staff_present: (
+        await db.prepare("SELECT COUNT(DISTINCT staff_user_id) AS c FROM attendance_logs WHERE nursery_id = ? AND attendance_date = ? AND staff_user_id IS NOT NULL AND status IN ('PRESENT','HALF_DAY')")
+          .get(nurseryId, today) as { c: number }
+      ).c,
+      labour_present: (
+        await db.prepare("SELECT COUNT(DISTINCT labour_id) AS c FROM attendance_logs WHERE nursery_id = ? AND attendance_date = ? AND labour_id IS NOT NULL AND status IN ('PRESENT','HALF_DAY')")
+          .get(nurseryId, today) as { c: number }
+      ).c,
+      overdue_followups: (
+        await db.prepare("SELECT COUNT(*) AS c FROM reminders WHERE nursery_id = ? AND status IN ('PENDING','RESCHEDULED') AND reminder_date < ?")
+          .get(nurseryId, today) as { c: number }
+      ).c,
+      tasks_due_today: (
+        await db.prepare("SELECT COUNT(*) AS c FROM tasks WHERE nursery_id = ? AND due_date = ? AND status IN ('PENDING','IN_PROGRESS')")
+          .get(nurseryId, today) as { c: number }
+      ).c,
     };
 
     const salesTrend = await db
@@ -297,6 +329,47 @@ export function registerDashboardReportsSettingsRoutes(app: Express): void {
          GROUP BY invoice_date ORDER BY invoice_date ASC`
       )
       .all(nurseryId, from, to);
+
+    const purchaseTrend = await db.prepare(
+      `SELECT purchase_date AS date, COALESCE(SUM(total_amount), 0) AS amount, COUNT(*) AS count
+       FROM purchases WHERE nursery_id = ? AND status != 'CANCELLED'
+         AND purchase_date BETWEEN ? AND ?
+       GROUP BY purchase_date ORDER BY purchase_date`
+    ).all(nurseryId, from, to);
+
+    const expenseTrend = await db.prepare(
+      `SELECT expense_date AS date, COALESCE(SUM(amount), 0) AS amount, COUNT(*) AS count
+       FROM expenses WHERE nursery_id = ? AND expense_date BETWEEN ? AND ?
+       GROUP BY expense_date ORDER BY expense_date`
+    ).all(nurseryId, from, to);
+
+    const collectionTrend = await db.prepare(
+      `SELECT event.date, SUM(event.amount) AS amount, SUM(event.payment_count) AS count
+       FROM (
+         SELECT payment_date AS date, amount, 1 AS payment_count
+         FROM payments
+         WHERE nursery_id = ? AND payment_date BETWEEN ? AND ?
+           AND notes NOT LIKE 'Applied booking advance %'
+         UNION ALL
+         SELECT payment_date AS date, amount, 1 AS payment_count
+         FROM booking_payments
+         WHERE nursery_id = ? AND payment_date BETWEEN ? AND ?
+         UNION ALL
+         SELECT refund_date AS date, -amount, 0 AS payment_count
+         FROM booking_refunds
+         WHERE nursery_id = ? AND refund_date BETWEEN ? AND ?
+       ) event
+       GROUP BY event.date ORDER BY event.date`
+    ).all(nurseryId, from, to, nurseryId, from, to, nurseryId, from, to);
+
+    const productionTrend = await db.prepare(
+      `SELECT sowing_date AS date, COUNT(*) AS count,
+        COALESCE(SUM(healthy_qty), 0) AS ready_quantity,
+        COALESCE(SUM(total_seeds_used), 0) AS seeds_used
+       FROM production_batches
+       WHERE nursery_id = ? AND stage != 'Cancelled' AND sowing_date BETWEEN ? AND ?
+       GROUP BY sowing_date ORDER BY sowing_date`
+    ).all(nurseryId, from, to);
 
     const recentPurchases = await db
       .prepare(
@@ -378,6 +451,10 @@ export function registerDashboardReportsSettingsRoutes(app: Express): void {
       range: { from, to },
       kpis,
       salesTrend,
+      purchaseTrend,
+      expenseTrend,
+      collectionTrend,
+      productionTrend,
       recentPurchases,
       productionOverview,
       financial: {
@@ -435,6 +512,10 @@ export function registerDashboardReportsSettingsRoutes(app: Express): void {
     const db = getDb();
     const from = toStr(req.query.from) || todayISO().slice(0, 8) + '01';
     const to = toStr(req.query.to) || todayISO();
+    const farmerId = Math.max(0, toNum(req.query.farmer_id));
+    const supplierId = Math.max(0, toNum(req.query.supplier_id));
+    const productId = Math.max(0, toNum(req.query.product_id));
+    const categoryId = Math.max(0, toNum(req.query.category_id));
 
     const stockByCategory = await db
       .prepare(
@@ -446,10 +527,11 @@ export function registerDashboardReportsSettingsRoutes(app: Express): void {
          JOIN products p ON p.id = ib.product_id AND p.nursery_id = ib.nursery_id
          JOIN categories c ON c.id = p.category_id AND c.nursery_id = p.nursery_id
          WHERE ib.nursery_id = ? AND ib.status = 'ACTIVE' AND ib.available_qty > 0
+           AND (? = 0 OR p.id = ?) AND (? = 0 OR c.id = ?)
          GROUP BY c.id, p.product_type
          ORDER BY stock_value DESC`
       )
-      .all(nurseryId);
+      .all(nurseryId, productId, productId, categoryId, categoryId);
 
     const sourcePlantStock = await db
       .prepare(
@@ -461,9 +543,10 @@ export function registerDashboardReportsSettingsRoutes(app: Express): void {
          FROM products p
          JOIN inventory_batches ib ON ib.product_id = p.id AND ib.nursery_id = p.nursery_id AND ib.status = 'ACTIVE'
          WHERE p.nursery_id = ? AND p.product_type IN ('READY_PLANTS','SEEDLINGS')
+           AND (? = 0 OR p.id = ?) AND (? = 0 OR p.category_id = ?)
          GROUP BY p.id HAVING total_qty > 0 ORDER BY p.name ASC`
       )
-      .all(nurseryId);
+      .all(nurseryId, productId, productId, categoryId, categoryId);
 
     const purchaseBySupplier = await db
       .prepare(
@@ -474,18 +557,20 @@ export function registerDashboardReportsSettingsRoutes(app: Express): void {
           COALESCE(SUM(p.pending_amount), 0) AS outstanding
          FROM purchases p JOIN suppliers s ON s.id = p.supplier_id AND s.nursery_id = p.nursery_id
          WHERE p.nursery_id = ? AND p.status != 'CANCELLED' AND p.purchase_date >= ? AND p.purchase_date <= ?
+           AND (? = 0 OR s.id = ?)
          GROUP BY s.id ORDER BY total_purchased DESC`
       )
-      .all(nurseryId, from, to);
+      .all(nurseryId, from, to, supplierId, supplierId);
 
     const productionReport = await db
       .prepare(
         `SELECT pb.*, p.name AS target_product_name
          FROM production_batches pb JOIN products p ON p.id = pb.target_product_id AND p.nursery_id = pb.nursery_id
          WHERE pb.nursery_id = ? AND pb.sowing_date >= ? AND pb.sowing_date <= ?
+           AND (? = 0 OR p.id = ?) AND (? = 0 OR p.category_id = ?)
          ORDER BY pb.sowing_date DESC`
       )
-      .all(nurseryId, from, to);
+      .all(nurseryId, from, to, productId, productId, categoryId, categoryId);
 
     const salesBySource = await db
       .prepare(
@@ -498,9 +583,10 @@ export function registerDashboardReportsSettingsRoutes(app: Express): void {
          JOIN sales s ON s.id = si.sale_id AND s.nursery_id = si.nursery_id
          JOIN products p ON p.id = si.product_id AND p.nursery_id = si.nursery_id
          WHERE si.nursery_id = ? AND s.payment_status != 'CANCELLED' AND s.invoice_date >= ? AND s.invoice_date <= ?
+           AND (? = 0 OR s.farmer_id = ?) AND (? = 0 OR p.id = ?) AND (? = 0 OR p.category_id = ?)
          GROUP BY si.source, p.product_type`
       )
-      .all(nurseryId, from, to);
+      .all(nurseryId, from, to, farmerId, farmerId, productId, productId, categoryId, categoryId);
 
     const salesByProduct = await db
       .prepare(
@@ -512,17 +598,32 @@ export function registerDashboardReportsSettingsRoutes(app: Express): void {
          JOIN sales s ON s.id = si.sale_id AND s.nursery_id = si.nursery_id
          JOIN products p ON p.id = si.product_id AND p.nursery_id = si.nursery_id
          WHERE si.nursery_id = ? AND s.payment_status != 'CANCELLED' AND s.invoice_date >= ? AND s.invoice_date <= ?
+           AND (? = 0 OR s.farmer_id = ?) AND (? = 0 OR p.id = ?) AND (? = 0 OR p.category_id = ?)
          GROUP BY p.id, si.source ORDER BY revenue DESC`
       )
-      .all(nurseryId, from, to);
+      .all(nurseryId, from, to, farmerId, farmerId, productId, productId, categoryId, categoryId);
 
     const collectionByMode = await db
       .prepare(
-        `SELECT payment_mode, COALESCE(SUM(amount), 0) AS total_collected, COUNT(*) AS count
-         FROM payments WHERE nursery_id = ? AND payment_date >= ? AND payment_date <= ?
-         GROUP BY payment_mode`
+        `SELECT event.payment_mode, COALESCE(SUM(event.amount), 0) AS total_collected,
+          COALESCE(SUM(event.payment_count), 0) AS count
+         FROM (
+           SELECT payment_mode, amount, 1 AS payment_count
+           FROM payments
+           WHERE nursery_id = ? AND payment_date BETWEEN ? AND ?
+             AND notes NOT LIKE 'Applied booking advance %'
+           UNION ALL
+           SELECT payment_mode, amount, 1 AS payment_count
+           FROM booking_payments
+           WHERE nursery_id = ? AND payment_date BETWEEN ? AND ?
+           UNION ALL
+           SELECT payment_mode, -amount, 0 AS payment_count
+           FROM booking_refunds
+           WHERE nursery_id = ? AND refund_date BETWEEN ? AND ?
+         ) event
+         GROUP BY event.payment_mode ORDER BY event.payment_mode`
       )
-      .all(nurseryId, from, to);
+      .all(nurseryId, from, to, nurseryId, from, to, nurseryId, from, to);
 
     const expenseByCategory = await db
       .prepare(
@@ -541,10 +642,10 @@ export function registerDashboardReportsSettingsRoutes(app: Express): void {
           COALESCE(SUM(s.paid_amount), 0) AS total_paid,
           COALESCE(SUM(s.pending_amount), 0) AS outstanding
          FROM farmers f LEFT JOIN sales s ON s.farmer_id = f.id AND s.nursery_id = f.nursery_id AND s.payment_status != 'CANCELLED' AND s.invoice_date >= ? AND s.invoice_date <= ?
-         WHERE f.nursery_id = ?
+         WHERE f.nursery_id = ? AND (? = 0 OR f.id = ?)
          GROUP BY f.id HAVING invoice_count > 0 ORDER BY total_spent DESC LIMIT 50`
       )
-      .all(from, to, nurseryId);
+      .all(from, to, nurseryId, farmerId, farmerId);
 
     const labourReport = await db
       .prepare(
@@ -607,6 +708,7 @@ export function registerDashboardReportsSettingsRoutes(app: Express): void {
 
     res.json({
       range: { from, to },
+      filters: { farmerId, supplierId, productId, categoryId },
       pnl: {
         revenue: revRow.revenue,
         cogs: cogsRow.cogs,
@@ -644,12 +746,26 @@ export function registerDashboardReportsSettingsRoutes(app: Express): void {
   app.put('/api/settings', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const nurseryId = getNurseryId(req);
     const b = req.body ?? {};
+    const logoUrl = toStr(b.logo_url);
+    const upiId = toStr(b.upi_id);
+    if (logoUrl) {
+      try {
+        if (new URL(logoUrl).protocol !== 'https:') throw new Error('Logo URL must use HTTPS.');
+      } catch {
+        res.status(400).json({ error: 'Enter a valid public HTTPS logo URL.' });
+        return;
+      }
+    }
+    if (upiId && !/^[\w.-]{2,128}@[A-Za-z0-9.-]{2,64}$/.test(upiId)) {
+      res.status(400).json({ error: 'Enter a valid UPI ID, such as nursery@bank.' });
+      return;
+    }
     await getDb()
       .prepare(
         `UPDATE nursery_settings SET
           nursery_name = ?, owner_name = ?, mobile = ?, email = ?, address = ?,
           village = ?, taluka = ?, district = ?, state = ?, pin_code = ?, gst_number = ?,
-          invoice_prefix = ?, invoice_footer = ?, invoice_terms = ?, default_language = ?,
+          logo_url = ?, upi_id = ?, upi_payee_name = ?, invoice_prefix = ?, invoice_footer = ?, invoice_terms = ?, default_language = ?,
           date_format = ?, low_stock_threshold = ?, reminder_days_before = ?, default_payment_mode = ?,
           fifo_default = ?, updated_at = CURRENT_TIMESTAMP
          WHERE nursery_id = ?`
@@ -666,6 +782,9 @@ export function registerDashboardReportsSettingsRoutes(app: Express): void {
         toStr(b.state) || 'Maharashtra',
         toStr(b.pin_code),
         toStr(b.gst_number),
+        logoUrl,
+        upiId,
+        toStr(b.upi_payee_name),
         toStr(b.invoice_prefix) || 'INV',
         toStr(b.invoice_footer),
         toStr(b.invoice_terms),
@@ -700,8 +819,8 @@ export function registerDashboardReportsSettingsRoutes(app: Express): void {
       return;
     }
     const { current_password, new_password } = req.body ?? {};
-    if (typeof new_password !== 'string' || new_password.length < 6) {
-      res.status(400).json({ error: 'New password must be at least 6 characters.' });
+    if (!hasValidPasswordLength(new_password)) {
+      res.status(400).json({ error: 'New password must be at least 12 characters.' });
       return;
     }
     const row = await getDb().prepare('SELECT password_hash FROM users WHERE id = ? AND nursery_id = ?').get(userId, nurseryId) as { password_hash: string } | undefined;

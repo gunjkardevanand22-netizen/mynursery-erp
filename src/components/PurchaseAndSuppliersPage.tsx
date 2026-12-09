@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Trash2, Printer, Eye, CreditCard, Search, UserPlus } from 'lucide-react';
-import { apiFetch, exportToCsv, formatDate, formatINR, formatNumber, todayISO } from '../lib/api.ts';
+import { apiFetch, createIdempotencyKey, exportToCsv, formatDate, formatINR, formatNumber, todayISO } from '../lib/api.ts';
+import { getUnitFactor, getUnitOptions } from '../lib/unitConversions.ts';
+import type { UnitConversionRule } from '../lib/unitConversions.ts';
 import { getProductTypeLabel, getStatusLabel, tr, type Lang } from '../i18n/translations.ts';
 import type { Product } from './StockAndProductsPage.tsx';
 
@@ -39,6 +41,7 @@ interface PurchaseRow {
 
 interface PlantItemDraft {
   product_id: number;
+  unit: string;
   plant_category: string;
   variety: string;
   propagation_method: string;
@@ -62,6 +65,9 @@ interface PlantItemDraft {
 
 interface GeneralItemDraft {
   product_id: number;
+  unit: string;
+  seed_packet_configuration_id: number;
+  seed_packet_count: number;
   variety: string;
   brand: string;
   manufacturer: string;
@@ -77,6 +83,27 @@ interface GeneralItemDraft {
   storage_location: string;
 }
 
+interface SeedPacketConfiguration {
+  id: number;
+  product_id: number;
+  seed_name: string;
+  seed_name_mr: string;
+  crop_name: string;
+  brand: string;
+  packet_weight_g: number;
+  seeds_per_packet: number;
+  purchase_price_per_packet: number;
+  supplier_id: number;
+  supplier_name: string;
+  default_expiry_date: string;
+  is_active: number;
+}
+
+interface PurchasePaymentAttempt {
+  key: string;
+  form: { amount: number; payment_date: string; payment_mode: string; reference_no: string; notes: string };
+}
+
 export const PurchaseAndSuppliersPage: React.FC<{
   lang: Lang;
   subView: string;
@@ -85,6 +112,8 @@ export const PurchaseAndSuppliersPage: React.FC<{
 }> = ({ lang, subView, onSubViewChange, notify }) => {
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
+  const [seedPacketConfigurations, setSeedPacketConfigurations] = useState<SeedPacketConfiguration[]>([]);
+  const [unitConversions, setUnitConversions] = useState<UnitConversionRule[]>([]);
   const [purchases, setPurchases] = useState<PurchaseRow[]>([]);
   const [returns, setReturns] = useState<Array<Record<string, unknown>>>([]);
   const [search, setSearch] = useState('');
@@ -129,6 +158,7 @@ export const PurchaseAndSuppliersPage: React.FC<{
     reference_no: '',
     notes: '',
   });
+  const [purchasePaymentAttempts, setPurchasePaymentAttempts] = useState<Record<number, PurchasePaymentAttempt>>({});
 
   // Special Plant Purchase Form State
   const [plantPur, setPlantPur] = useState({
@@ -155,6 +185,7 @@ export const PurchaseAndSuppliersPage: React.FC<{
   const [plantItems, setPlantItems] = useState<PlantItemDraft[]>([
     {
       product_id: 0,
+      unit: '',
       plant_category: 'Fruit Plants',
       variety: '',
       propagation_method: 'Grafted',
@@ -192,6 +223,9 @@ export const PurchaseAndSuppliersPage: React.FC<{
   const [genItems, setGenItems] = useState<GeneralItemDraft[]>([
     {
       product_id: 0,
+      unit: '',
+      seed_packet_configuration_id: 0,
+      seed_packet_count: 0,
       variety: '',
       brand: '',
       manufacturer: '',
@@ -221,14 +255,18 @@ export const PurchaseAndSuppliersPage: React.FC<{
 
   const loadAll = async () => {
     try {
-      const [sRes, pRes, purRes, rRes] = await Promise.all([
+      const [sRes, pRes, purRes, rRes, conversionRes, seedPacketConfigurationsResult] = await Promise.all([
         apiFetch<{ suppliers: Supplier[] }>(`/api/suppliers?search=${encodeURIComponent(search)}`),
         apiFetch<{ products: Product[] }>('/api/products?active=1'),
         apiFetch<{ purchases: PurchaseRow[] }>(`/api/purchases?search=${encodeURIComponent(search)}`),
         apiFetch<{ returns: Array<Record<string, unknown>> }>('/api/purchase-returns'),
+        apiFetch<{ conversions: UnitConversionRule[] }>('/api/unit-conversions'),
+        apiFetch<{ configurations: SeedPacketConfiguration[] }>('/api/seed-packets/configurations?active=1'),
       ]);
       setSuppliers(sRes.suppliers);
       setProducts(pRes.products);
+      setUnitConversions(conversionRes.conversions);
+      setSeedPacketConfigurations(seedPacketConfigurationsResult.configurations);
       setPurchases(purRes.purchases);
       setReturns(rRes.returns);
     } catch (err) {
@@ -242,6 +280,8 @@ export const PurchaseAndSuppliersPage: React.FC<{
 
   const plantProducts = products.filter((p) => p.product_type === 'READY_PLANTS' || p.product_type === 'SEEDLINGS');
   const generalProducts = products.filter((p) => p.product_type !== 'READY_PLANTS' && p.product_type !== 'SEEDLINGS');
+  const unitFactor = (fromUnit: string, toUnit: string) => getUnitFactor(unitConversions, fromUnit, toUnit);
+  const activeSeedPacketConfigurations = seedPacketConfigurations.filter((configuration) => configuration.is_active === 1);
 
   // Plant Purchase calculations
   const plantSubtotal = plantItems.reduce(
@@ -255,7 +295,11 @@ export const PurchaseAndSuppliersPage: React.FC<{
     plantPur.packaging_charge +
     plantPur.other_charges;
   const plantTotal = Math.max(0, plantSubtotal + plantAdditional + plantPur.tax_amount - plantPur.discount_amount);
-  const totalAcceptedPlants = plantItems.reduce((s, it) => s + it.qty_accepted, 0);
+  const totalAcceptedPlants = plantItems.reduce((sum, item) => {
+    const product = plantProducts.find((candidate) => candidate.id === item.product_id);
+    const factor = product ? unitFactor(item.unit || product.unit, product.unit) : null;
+    return sum + (factor === null ? 0 : item.qty_accepted * factor);
+  }, 0);
   const avgLandedCostPerPlant = totalAcceptedPlants > 0 ? plantTotal / totalAcceptedPlants : 0;
 
   // General Purchase calculations
@@ -340,6 +384,25 @@ export const PurchaseAndSuppliersPage: React.FC<{
       notify('error', lang === 'mr' ? 'कृपया पुरवठादार निवडा.' : 'Please select a supplier.');
       return;
     }
+    for (const item of genItems) {
+      const product = generalProducts.find((candidate) => candidate.id === item.product_id);
+      if (product?.product_type !== 'SEEDS') continue;
+      const configuration = activeSeedPacketConfigurations.find(
+        (candidate) => candidate.id === item.seed_packet_configuration_id && candidate.product_id === item.product_id
+      );
+      if (!configuration) {
+        notify('error', 'Select a packet configuration for every seed product before purchasing.');
+        return;
+      }
+      if (configuration.supplier_id !== genPur.supplier_id) {
+        notify('error', `The selected packet configuration requires supplier ${configuration.supplier_name}.`);
+        return;
+      }
+      if (!Number.isSafeInteger(item.seed_packet_count) || item.seed_packet_count <= 0) {
+        notify('error', 'Seed packet purchases require a positive whole packet count.');
+        return;
+      }
+    }
     setSubmitting(true);
     try {
       const res = await apiFetch<{ purchase: { id: number; purchase_number: string } }>('/api/purchases', {
@@ -395,16 +458,29 @@ export const PurchaseAndSuppliersPage: React.FC<{
   const submitSupplierPayment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!payPurchase) return;
+    const attempt = purchasePaymentAttempts[payPurchase.id] ?? {
+      key: createIdempotencyKey(),
+      form: payForm,
+    };
+    setPurchasePaymentAttempts((current) => ({ ...current, [payPurchase.id]: attempt }));
+    setSubmitting(true);
     try {
       const res = await apiFetch<{ payment_number: string }>(`/api/purchases/${payPurchase.id}/payments`, {
         method: 'POST',
-        body: JSON.stringify(payForm),
+        body: JSON.stringify({ ...attempt.form, idempotency_key: attempt.key }),
       });
       notify('success', `${lang === 'mr' ? 'पेमेंट नोंदवले:' : 'Payment recorded:'} ${res.payment_number}`);
+      setPurchasePaymentAttempts((current) => {
+        const next = { ...current };
+        delete next[payPurchase.id];
+        return next;
+      });
       setPayPurchase(null);
       loadAll();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Payment failed');
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -578,6 +654,7 @@ export const PurchaseAndSuppliersPage: React.FC<{
                     ...plantItems,
                     {
                       product_id: 0,
+                      unit: '',
                       plant_category: 'Fruit Plants',
                       variety: '',
                       propagation_method: 'Grafted',
@@ -649,6 +726,7 @@ export const PurchaseAndSuppliersPage: React.FC<{
                             copy[idx] = {
                               ...it,
                               product_id: pid,
+                              unit: p?.unit ?? '',
                               plant_category: p?.category_name ?? it.plant_category,
                               variety: p?.variety ?? '',
                               rate_per_unit: p?.default_purchase_rate ?? it.rate_per_unit,
@@ -664,6 +742,35 @@ export const PurchaseAndSuppliersPage: React.FC<{
                               {lang === 'mr' && p.name_mr ? p.name_mr : p.name} ({p.category_name})
                             </option>
                           ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-slate-700 mb-1">
+                          {lang === 'mr' ? 'खरेदी एकक' : 'Purchase Unit'}
+                        </label>
+                        <select
+                          disabled={!plantProducts.find((product) => product.id === it.product_id)}
+                          value={it.unit || plantProducts.find((product) => product.id === it.product_id)?.unit || ''}
+                          onChange={(e) => {
+                            const product = plantProducts.find((item) => item.id === it.product_id);
+                            if (!product) return;
+                            const factor = unitFactor(e.target.value, product.unit);
+                            if (factor === null) {
+                              notify('error', `No conversion is configured from ${e.target.value} to ${product.unit}.`);
+                              return;
+                            }
+                            const copy = [...plantItems];
+                            copy[idx] = {
+                              ...it,
+                              unit: e.target.value,
+                              rate_per_unit: Number((product.default_purchase_rate * factor).toFixed(2)),
+                            };
+                            setPlantItems(copy);
+                          }}
+                          className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white disabled:bg-slate-100"
+                        >
+                          {getUnitOptions(unitConversions, plantProducts.find((product) => product.id === it.product_id)?.unit || '')
+                            .map((option) => <option key={option.code} value={option.code}>{option.label}</option>)}
                         </select>
                       </div>
                       <div>
@@ -717,7 +824,7 @@ export const PurchaseAndSuppliersPage: React.FC<{
                       </div>
                       <div>
                         <label className="block text-xs font-medium text-slate-700 mb-1">
-                          {lang === 'mr' ? 'प्राप्त संख्या *' : 'Qty Received *'}
+                          {lang === 'mr' ? 'प्राप्त संख्या *' : `Qty Received * (${it.unit || 'unit'})`}
                         </label>
                         <input
                           type="number"
@@ -735,7 +842,7 @@ export const PurchaseAndSuppliersPage: React.FC<{
                       </div>
                       <div>
                         <label className="block text-xs font-medium text-slate-700 mb-1">
-                          {lang === 'mr' ? 'खरेदी दर / रोप (₹) *' : 'Rate / Plant (₹) *'}
+                          {lang === 'mr' ? `खरेदी दर / ${it.unit || 'रोप'} (₹) *` : `Rate / ${it.unit || 'plant'} (₹) *`}
                         </label>
                         <input
                           type="number"
@@ -1100,6 +1207,9 @@ export const PurchaseAndSuppliersPage: React.FC<{
                     ...genItems,
                     {
                       product_id: 0,
+                      unit: '',
+                      seed_packet_configuration_id: 0,
+                      seed_packet_count: 0,
                       variety: '',
                       brand: '',
                       manufacturer: '',
@@ -1133,15 +1243,28 @@ export const PurchaseAndSuppliersPage: React.FC<{
                     onChange={(e) => {
                       const pid = Number(e.target.value);
                       const p = generalProducts.find((x) => x.id === pid);
+                      const packetConfig = p?.product_type === 'SEEDS'
+                        ? activeSeedPacketConfigurations.find((configuration) => configuration.product_id === pid
+                          && configuration.supplier_id === genPur.supplier_id)
+                          ?? activeSeedPacketConfigurations.find((configuration) => configuration.product_id === pid)
+                        : undefined;
                       const copy = [...genItems];
                       copy[idx] = {
                         ...it,
                         product_id: pid,
+                        unit: packetConfig ? 'Packet' : p?.unit ?? '',
+                        seed_packet_configuration_id: packetConfig?.id ?? 0,
+                        seed_packet_count: 0,
                         variety: p?.variety ?? '',
-                        rate_per_unit: p?.default_purchase_rate ?? 0,
+                        brand: packetConfig?.brand ?? '',
+                        expiry_date: packetConfig?.default_expiry_date ?? '',
+                        rate_per_unit: packetConfig?.purchase_price_per_packet ?? p?.default_purchase_rate ?? 0,
                         selling_price: p?.default_selling_rate ?? 0,
                       };
                       setGenItems(copy);
+                      if (packetConfig && packetConfig.supplier_id !== genPur.supplier_id) {
+                        setGenPur({ ...genPur, supplier_id: packetConfig.supplier_id });
+                      }
                     }}
                     className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white"
                   >
@@ -1153,25 +1276,109 @@ export const PurchaseAndSuppliersPage: React.FC<{
                     ))}
                   </select>
                 </div>
+                {generalProducts.find((product) => product.id === it.product_id)?.product_type === 'SEEDS' ? (
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      {lang === 'mr' ? 'पॅकेट कॉन्फिगरेशन *' : 'Packet Configuration *'}
+                    </label>
+                    <select
+                      required
+                      value={it.seed_packet_configuration_id}
+                      onChange={(e) => {
+                        const configuration = activeSeedPacketConfigurations.find((item) => item.id === Number(e.target.value));
+                        const copy = [...genItems];
+                        copy[idx] = {
+                          ...it,
+                          seed_packet_configuration_id: configuration?.id ?? 0,
+                          seed_packet_count: 0,
+                          qty_received: 0,
+                          qty_accepted: 0,
+                          unit: 'Packet',
+                          brand: configuration?.brand ?? '',
+                          expiry_date: configuration?.default_expiry_date ?? '',
+                          rate_per_unit: configuration?.purchase_price_per_packet ?? 0,
+                        };
+                        setGenItems(copy);
+                        if (configuration && configuration.supplier_id !== genPur.supplier_id) {
+                          setGenPur({ ...genPur, supplier_id: configuration.supplier_id });
+                        }
+                      }}
+                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white"
+                    >
+                      <option value={0}>-- {lang === 'mr' ? 'पॅकेट निवडा' : 'Select packet size'} --</option>
+                      {activeSeedPacketConfigurations
+                        .filter((configuration) => configuration.product_id === it.product_id)
+                        .map((configuration) => (
+                          <option key={configuration.id} value={configuration.id}>
+                            {configuration.packet_weight_g} g · {formatNumber(configuration.seeds_per_packet)} seeds · {configuration.supplier_name}
+                          </option>
+                        ))}
+                    </select>
+                    {!activeSeedPacketConfigurations.some((configuration) => configuration.product_id === it.product_id) && (
+                      <p className="mt-1 text-[11px] text-amber-700">
+                        Configure this seed under Stock Management &gt; Seed Packets first.
+                      </p>
+                    )}
+                  </div>
+                ) : <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    {lang === 'mr' ? 'खरेदी एकक' : 'Purchase Unit'}
+                  </label>
+                  <select
+                    disabled={!generalProducts.find((product) => product.id === it.product_id)}
+                    value={it.unit || generalProducts.find((product) => product.id === it.product_id)?.unit || ''}
+                    onChange={(e) => {
+                      const product = generalProducts.find((item) => item.id === it.product_id);
+                      if (!product) return;
+                      const factor = unitFactor(e.target.value, product.unit);
+                      if (factor === null) {
+                        notify('error', `No conversion is configured from ${e.target.value} to ${product.unit}.`);
+                        return;
+                      }
+                      const copy = [...genItems];
+                      copy[idx] = {
+                        ...it,
+                        unit: e.target.value,
+                        rate_per_unit: Number((product.default_purchase_rate * factor).toFixed(2)),
+                      };
+                      setGenItems(copy);
+                    }}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white disabled:bg-slate-100"
+                  >
+                    {getUnitOptions(unitConversions, generalProducts.find((product) => product.id === it.product_id)?.unit || '')
+                      .map((option) => <option key={option.code} value={option.code}>{option.label}</option>)}
+                  </select>
+                </div>}
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">{tr('quantity', lang)} *</label>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    {generalProducts.find((product) => product.id === it.product_id)?.product_type === 'SEEDS'
+                    ? (lang === 'mr' ? 'पॅकेट संख्या *' : 'Packet Count *')
+                    : `${tr('quantity', lang)} * (${it.unit || 'unit'})`}
+                  </label>
                   <input
                     type="number"
-                    step="0.01"
-                    min="0.01"
+                    step={generalProducts.find((product) => product.id === it.product_id)?.product_type === 'SEEDS' ? '1' : '0.01'}
+                    min={generalProducts.find((product) => product.id === it.product_id)?.product_type === 'SEEDS' ? '1' : '0.01'}
                     required
                     value={it.qty_received || ''}
                     onChange={(e) => {
                       const q = Math.max(0, Number(e.target.value));
                       const copy = [...genItems];
-                      copy[idx] = { ...it, qty_received: q, qty_accepted: q };
+                      copy[idx] = {
+                        ...it,
+                        qty_received: q,
+                        qty_accepted: q,
+                        seed_packet_count: generalProducts.find((product) => product.id === it.product_id)?.product_type === 'SEEDS' ? q : 0,
+                      };
                       setGenItems(copy);
                     }}
                     className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono bg-white"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">{tr('rate', lang)} (₹) *</label>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    {tr('rate', lang)} (₹ / {it.unit || 'unit'}) *
+                  </label>
                   <input
                     type="number"
                     step="0.01"
@@ -1183,7 +1390,8 @@ export const PurchaseAndSuppliersPage: React.FC<{
                       copy[idx] = { ...it, rate_per_unit: Math.max(0, Number(e.target.value)) };
                       setGenItems(copy);
                     }}
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono bg-white"
+                    readOnly={generalProducts.find((product) => product.id === it.product_id)?.product_type === 'SEEDS'}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono bg-white read-only:bg-slate-100"
                   />
                 </div>
                 <div>
@@ -1196,7 +1404,8 @@ export const PurchaseAndSuppliersPage: React.FC<{
                       copy[idx] = { ...it, brand: e.target.value };
                       setGenItems(copy);
                     }}
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white"
+                    readOnly={generalProducts.find((product) => product.id === it.product_id)?.product_type === 'SEEDS'}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white read-only:bg-slate-100"
                   />
                 </div>
                 <div>
@@ -1231,6 +1440,12 @@ export const PurchaseAndSuppliersPage: React.FC<{
                     <div className="py-2 text-sm font-bold font-mono tabular-nums text-slate-900">
                       {formatINR(it.qty_received * it.rate_per_unit - it.discount)}
                     </div>
+                    {activeSeedPacketConfigurations.find((configuration) => configuration.id === it.seed_packet_configuration_id) && (
+                      <p className="text-[11px] text-slate-500">
+                        {formatNumber(it.seed_packet_count * (activeSeedPacketConfigurations.find((configuration) => configuration.id === it.seed_packet_configuration_id)?.packet_weight_g ?? 0))} g ·{' '}
+                        {formatNumber(it.seed_packet_count * (activeSeedPacketConfigurations.find((configuration) => configuration.id === it.seed_packet_configuration_id)?.seeds_per_packet ?? 0))} seeds
+                      </p>
+                    )}
                   </div>
                   {genItems.length > 1 && (
                     <button
@@ -1377,7 +1592,13 @@ export const PurchaseAndSuppliersPage: React.FC<{
                               type="button"
                               onClick={() => {
                                 setPayPurchase(p);
-                                setPayForm({ amount: p.pending_amount, payment_date: todayISO(), payment_mode: 'Cash', reference_no: '', notes: '' });
+                                setPayForm(purchasePaymentAttempts[p.id]?.form ?? {
+                                  amount: p.pending_amount,
+                                  payment_date: todayISO(),
+                                  payment_mode: 'Cash',
+                                  reference_no: '',
+                                  notes: '',
+                                });
                               }}
                               className="inline-flex items-center gap-1 text-xs font-medium text-green-700 hover:underline"
                             >
@@ -1657,10 +1878,10 @@ export const PurchaseAndSuppliersPage: React.FC<{
                         <div className="font-medium text-slate-900">{String(it.product_name)}</div>
                         <div className="font-mono text-[11px] text-slate-500">{String(it.batch_code)}</div>
                       </td>
-                      <td className="py-2 px-2 text-right font-mono">{String(it.qty_received)}</td>
-                      <td className="py-2 px-2 text-right font-mono text-green-700 font-semibold">{String(it.qty_accepted)}</td>
-                      <td className="py-2 px-2 text-right font-mono text-red-600">{String(it.qty_rejected)}</td>
-                      <td className="py-2 px-2 text-right font-mono">{formatINR(Number(it.rate_per_unit))}</td>
+                      <td className="py-2 px-2 text-right font-mono">{formatNumber(Number(it.entered_qty_received) || Number(it.qty_received))} {String(it.entered_unit || it.unit || '')}</td>
+                      <td className="py-2 px-2 text-right font-mono text-green-700 font-semibold">{formatNumber(Number(it.entered_qty_accepted) || Number(it.qty_accepted))} {String(it.entered_unit || it.unit || '')}</td>
+                      <td className="py-2 px-2 text-right font-mono text-red-600">{formatNumber(Number(it.entered_qty_rejected) || Number(it.qty_rejected))} {String(it.entered_unit || it.unit || '')}</td>
+                      <td className="py-2 px-2 text-right font-mono">{formatINR(Number(it.rate_per_unit))} / {String(it.entered_unit || it.unit || '')}</td>
                       <td className="py-2 px-2 text-right font-mono font-semibold">₹{Number(it.landed_cost_per_unit).toFixed(3)}</td>
                       <td className="py-2 px-2 text-right font-mono">{formatINR(Number(it.item_total))}</td>
                     </tr>
@@ -1708,6 +1929,7 @@ export const PurchaseAndSuppliersPage: React.FC<{
             <p className="text-xs text-slate-600">
               {payPurchase.supplier_name} · {tr('pending', lang)}: <strong className="font-mono">{formatINR(payPurchase.pending_amount)}</strong>
             </p>
+            {purchasePaymentAttempts[payPurchase.id] && <p className="text-xs text-amber-800">{lang === 'mr' ? 'पेमेंट स्थिती निश्चित करण्यासाठी त्याच विनंतीचा पुन्हा प्रयत्न करा.' : 'Retry the same request to safely confirm the payment status.'}</p>}
             <div className="space-y-3">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">{tr('amount', lang)} (₹) *</label>
@@ -1717,6 +1939,7 @@ export const PurchaseAndSuppliersPage: React.FC<{
                   min="0.01"
                   max={payPurchase.pending_amount}
                   required
+                  disabled={submitting || Boolean(purchasePaymentAttempts[payPurchase.id])}
                   value={payForm.amount}
                   onChange={(e) => setPayForm({ ...payForm, amount: Number(e.target.value) })}
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
@@ -1727,6 +1950,7 @@ export const PurchaseAndSuppliersPage: React.FC<{
                   <label className="block text-xs font-medium text-slate-700 mb-1">{tr('date', lang)}</label>
                   <input
                     type="date"
+                    disabled={submitting || Boolean(purchasePaymentAttempts[payPurchase.id])}
                     value={payForm.payment_date}
                     onChange={(e) => setPayForm({ ...payForm, payment_date: e.target.value })}
                     className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
@@ -1735,6 +1959,7 @@ export const PurchaseAndSuppliersPage: React.FC<{
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">{tr('paymentMode', lang)}</label>
                   <select
+                    disabled={submitting || Boolean(purchasePaymentAttempts[payPurchase.id])}
                     value={payForm.payment_mode}
                     onChange={(e) => setPayForm({ ...payForm, payment_mode: e.target.value })}
                     className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white"
@@ -1750,6 +1975,8 @@ export const PurchaseAndSuppliersPage: React.FC<{
                 <label className="block text-xs font-medium text-slate-700 mb-1">Reference No.</label>
                 <input
                   type="text"
+                  maxLength={255}
+                  disabled={submitting || Boolean(purchasePaymentAttempts[payPurchase.id])}
                   value={payForm.reference_no}
                   onChange={(e) => setPayForm({ ...payForm, reference_no: e.target.value })}
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
@@ -1757,11 +1984,11 @@ export const PurchaseAndSuppliersPage: React.FC<{
               </div>
             </div>
             <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setPayPurchase(null)} className="rounded-lg border border-slate-300 px-4 py-2 text-sm">
+              <button type="button" disabled={submitting} onClick={() => setPayPurchase(null)} className="rounded-lg border border-slate-300 px-4 py-2 text-sm disabled:opacity-50">
                 {tr('cancel', lang)}
               </button>
-              <button type="submit" className="rounded-lg bg-green-700 px-4 py-2 text-sm font-semibold text-white">
-                {tr('save', lang)}
+              <button type="submit" disabled={submitting} className="rounded-lg bg-green-700 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">
+                {submitting ? 'Saving…' : tr('save', lang)}
               </button>
             </div>
           </form>

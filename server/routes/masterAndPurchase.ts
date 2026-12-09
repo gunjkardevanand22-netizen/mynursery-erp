@@ -1,6 +1,9 @@
 import type { Express, Response } from 'express';
 import { getDb, logAudit, nextCode, runInTransaction, todayISO } from '../db.ts';
 import { requireNurseryAdmin, requireTenantAuth, type AuthenticatedRequest } from '../auth.ts';
+import { convertUnitQuantity, getUnitFactor } from '../unitConversion.ts';
+import { calculateSeedPacketPurchase } from '../seedPacketsDomain.ts';
+import { isValidIdempotencyKey } from '../paymentDomain.ts';
 
 function toNum(v: unknown, fallback = 0): number {
   const n = Number(v);
@@ -17,6 +20,15 @@ function getNurseryId(req: AuthenticatedRequest): number {
     throw new Error('Authenticated tenant is missing a valid nursery ID.');
   }
   return nurseryId;
+}
+
+async function ensureProductUnit(nurseryId: number, unit: string): Promise<void> {
+  const code = unit.trim();
+  if (!code) return;
+  await getDb().prepare(
+    `INSERT IGNORE INTO units (nursery_id, code, name, abbreviation, dimension)
+     VALUES (?, ?, ?, ?, 'COUNT')`
+  ).run(nurseryId, code, code, code.slice(0, 32));
 }
 
 const publicTransactionErrors = new Set([
@@ -151,6 +163,7 @@ export function registerMasterAndPurchaseRoutes(app: Express): void {
       return;
     }
 
+    await ensureProductUnit(nurseryId, unit);
     const code = toStr(req.body?.product_code) || await nextCode('PRD', 'products', 'product_code', nurseryId);
     const result = await db
       .prepare(
@@ -194,6 +207,14 @@ export function registerMasterAndPurchaseRoutes(app: Express): void {
       res.status(400).json({ error: 'Category not found for this nursery.' });
       return;
     }
+    const hasSeedPackets = await db.prepare(
+      'SELECT 1 FROM seed_packet_configurations WHERE product_id = ? AND nursery_id = ? LIMIT 1'
+    ).get(id, nurseryId);
+    if (hasSeedPackets && unit.trim().toLowerCase() !== 'gram') {
+      res.status(400).json({ error: 'A seed product with packet configurations must keep Gram as its stock unit.' });
+      return;
+    }
+    await ensureProductUnit(nurseryId, unit);
     await db.prepare(
       `UPDATE products SET name = ?, name_mr = ?, category_id = ?, subcategory = ?, unit = ?, variety = ?, description = ?, min_stock_level = ?, default_purchase_rate = ?, default_selling_rate = ?, is_reusable = ?, is_active = ? WHERE id = ? AND nursery_id = ?`
     ).run(name, nameMr, categoryId, subcategory, unit, variety, description, minStock, defPurchase, defSelling, isReusable, isActive, id, nurseryId);
@@ -249,6 +270,7 @@ export function registerMasterAndPurchaseRoutes(app: Express): void {
           .get(nurseryId, name, pType);
         if (!exists) {
           const code = await nextCode('PRD', 'products', 'product_code', nurseryId);
+          await ensureProductUnit(nurseryId, unit);
           await txDb.prepare(
             `INSERT INTO products
                (nursery_id, product_code, name, name_mr, category_id, product_type, unit, variety, description, min_stock_level, default_purchase_rate, default_selling_rate, is_reusable)
@@ -458,6 +480,13 @@ export function registerMasterAndPurchaseRoutes(app: Express): void {
       qty_accepted: number;
       qty_rejected: number;
       qty_damaged: number;
+      entered_qty_ordered: number;
+      entered_qty_received: number;
+      entered_qty_accepted: number;
+      entered_qty_rejected: number;
+      entered_qty_damaged: number;
+      entered_unit: string;
+      unit_factor: number;
       rate_per_unit: number;
       discount: number;
       item_total: number;
@@ -473,27 +502,146 @@ export function registerMasterAndPurchaseRoutes(app: Express): void {
       rejection_reason: string;
       inspection_notes: string;
       selling_price: number;
+      seed_packet_configuration_id: number | null;
+      seed_packet_count: number;
+      seed_total_count: number;
+      seed_packet_weight_g: number;
+      seed_seeds_per_packet: number;
+      seed_price_per_packet: number;
     }> = [];
 
     for (const raw of items) {
       const productId = toNum(raw.product_id);
-      const qtyReceived = Math.max(0, toNum(raw.qty_received ?? raw.quantity));
-      const qtyOrdered = Math.max(0, toNum(raw.qty_ordered, qtyReceived));
-      const qtyAccepted = purchaseType === 'PLANT' ? Math.max(0, toNum(raw.qty_accepted, qtyReceived)) : Math.max(0, toNum(raw.qty_accepted, qtyReceived));
-      const qtyRejected = Math.max(0, toNum(raw.qty_rejected, 0));
-      const qtyDamaged = Math.max(0, toNum(raw.qty_damaged, 0));
-      const rate = Math.max(0, toNum(raw.rate_per_unit ?? raw.rate));
+      let enteredQtyReceived = Math.max(0, toNum(raw.qty_received ?? raw.quantity));
+      let enteredQtyOrdered = Math.max(0, toNum(raw.qty_ordered, enteredQtyReceived));
+      let enteredQtyAccepted = Math.max(0, toNum(raw.qty_accepted, enteredQtyReceived));
+      let enteredQtyRejected = Math.max(0, toNum(raw.qty_rejected, 0));
+      let enteredQtyDamaged = Math.max(0, toNum(raw.qty_damaged, 0));
+      let rate = Math.max(0, toNum(raw.rate_per_unit ?? raw.rate));
       const itemDiscount = Math.max(0, toNum(raw.discount));
+      const packetConfigurationId = toNum(raw.seed_packet_configuration_id);
+      let packetCount = 0;
+      let totalSeeds = 0;
+      let packetWeightGrams = 0;
+      let seedsPerPacket = 0;
+      let packetPrice = 0;
+      let packetBrand = '';
+      let packetExpiry = '';
 
-      if (!productId || qtyReceived <= 0) {
+      if (!productId || enteredQtyReceived <= 0) {
         res.status(400).json({ error: 'Each item must have a valid product and positive received quantity.' });
         return;
       }
-      if (qtyAccepted + qtyRejected > qtyReceived + 0.0001) {
+      const product = await getDb().prepare('SELECT unit, product_type FROM products WHERE id = ? AND nursery_id = ?')
+        .get<{ unit: string; product_type: string }>(productId, nurseryId);
+      if (!product) {
+        res.status(400).json({ error: 'Selected purchase product was not found in this nursery.' });
+        return;
+      }
+      let unitFactor: number;
+      let enteredUnit = toStr(raw.unit) || product.unit;
+      let qtyReceived: number;
+      let qtyOrdered: number;
+      let qtyAccepted: number;
+      let qtyRejected: number;
+      let qtyDamaged: number;
+
+      if (product.product_type === 'SEEDS') {
+        packetCount = toNum(raw.seed_packet_count, enteredQtyReceived);
+        if (!Number.isInteger(packetConfigurationId) || packetConfigurationId <= 0
+          || !Number.isSafeInteger(packetCount) || packetCount <= 0) {
+          res.status(400).json({ error: 'Seed purchases require an active packet configuration and a positive whole packet count.' });
+          return;
+        }
+        if (product.unit.trim().toLowerCase() !== 'gram') {
+          res.status(400).json({ error: 'Seed packet products must use Gram as their stock unit.' });
+          return;
+        }
+        const packetConfig = await getDb().prepare(
+          `SELECT packet_weight_g, seeds_per_packet, purchase_price_per_packet, supplier_id, brand, default_expiry_date
+           FROM seed_packet_configurations
+           WHERE id = ? AND product_id = ? AND nursery_id = ? AND is_active = 1`
+        ).get<{
+          packet_weight_g: number;
+          seeds_per_packet: number;
+          purchase_price_per_packet: number;
+          supplier_id: number;
+          brand: string;
+          default_expiry_date: string;
+        }>(packetConfigurationId, productId, nurseryId);
+        if (!packetConfig) {
+          res.status(400).json({ error: 'Selected seed packet configuration is not active for this seed product.' });
+          return;
+        }
+        if (packetConfig.supplier_id !== supplierId) {
+          res.status(400).json({ error: 'Seed packet configuration supplier must match the purchase supplier.' });
+          return;
+        }
+        if (enteredQtyAccepted !== packetCount || enteredQtyRejected !== 0 || enteredQtyDamaged !== 0) {
+          res.status(400).json({ error: 'Packet-based seed purchases must be accepted in full; record damaged packets separately.' });
+          return;
+        }
+        try {
+          const totals = calculateSeedPacketPurchase(
+            packetCount,
+            Number(packetConfig.packet_weight_g),
+            Number(packetConfig.seeds_per_packet),
+            Number(packetConfig.purchase_price_per_packet)
+          );
+          packetWeightGrams = Number(packetConfig.packet_weight_g);
+          seedsPerPacket = Number(packetConfig.seeds_per_packet);
+          totalSeeds = totals.totalSeeds;
+          packetPrice = Number(packetConfig.purchase_price_per_packet);
+        } catch (error) {
+          res.status(400).json({ error: error instanceof Error ? error.message : 'Seed packet configuration is invalid.' });
+          return;
+        }
+        enteredQtyReceived = packetCount;
+        enteredQtyOrdered = packetCount;
+        enteredQtyAccepted = packetCount;
+        enteredQtyRejected = 0;
+        enteredQtyDamaged = 0;
+        enteredUnit = 'Packet';
+        unitFactor = packetWeightGrams;
+        qtyReceived = Number((packetCount * packetWeightGrams).toFixed(8));
+        qtyOrdered = qtyReceived;
+        qtyAccepted = qtyReceived;
+        qtyRejected = 0;
+        qtyDamaged = 0;
+        rate = packetPrice;
+        packetBrand = toStr(packetConfig.brand);
+        packetExpiry = toStr(packetConfig.default_expiry_date);
+      } else {
+        if (packetConfigurationId > 0) {
+          res.status(400).json({ error: 'Packet configurations can only be used with seed products.' });
+          return;
+        }
+        if (enteredQtyAccepted + enteredQtyRejected > enteredQtyReceived + 0.0001) {
+          res.status(400).json({ error: 'Accepted + Rejected quantity cannot exceed Quantity Received.' });
+          return;
+        }
+        try {
+          unitFactor = await getUnitFactor(getDb(), nurseryId, enteredUnit, product.unit);
+        } catch (error) {
+          res.status(400).json({ error: error instanceof Error ? error.message : 'Invalid purchase unit conversion.' });
+          return;
+        }
+        qtyReceived = convertUnitQuantity(enteredQtyReceived, unitFactor);
+        qtyOrdered = convertUnitQuantity(enteredQtyOrdered, unitFactor);
+        qtyAccepted = convertUnitQuantity(enteredQtyAccepted, unitFactor);
+        qtyRejected = convertUnitQuantity(enteredQtyRejected, unitFactor);
+        qtyDamaged = convertUnitQuantity(enteredQtyDamaged, unitFactor);
+      }
+
+      if (qtyReceived <= 0) {
+        res.status(400).json({ error: 'Converted received quantity must be greater than zero.' });
+        return;
+      }
+      if (enteredQtyAccepted + enteredQtyRejected > enteredQtyReceived + 0.0001) {
         res.status(400).json({ error: 'Accepted + Rejected quantity cannot exceed Quantity Received.' });
         return;
       }
-      const lineTotal = Math.max(0, qtyReceived * rate - itemDiscount);
+      const lineTotal = Math.max(0, enteredQtyReceived * rate - itemDiscount);
       subtotal += lineTotal;
       normalizedItems.push({
         product_id: productId,
@@ -512,21 +660,34 @@ export function registerMasterAndPurchaseRoutes(app: Express): void {
         qty_accepted: qtyAccepted,
         qty_rejected: qtyRejected,
         qty_damaged: qtyDamaged,
+        entered_qty_ordered: enteredQtyOrdered,
+        entered_qty_received: enteredQtyReceived,
+        entered_qty_accepted: enteredQtyAccepted,
+        entered_qty_rejected: enteredQtyRejected,
+        entered_qty_damaged: enteredQtyDamaged,
+        entered_unit: enteredUnit,
+        unit_factor: unitFactor,
         rate_per_unit: rate,
         discount: itemDiscount,
         item_total: lineTotal,
         lot_number: toStr(raw.lot_number),
         batch_number: toStr(raw.batch_number),
-        brand: toStr(raw.brand),
-        manufacturer: toStr(raw.manufacturer),
+        brand: packetConfigurationId > 0 ? packetBrand : toStr(raw.brand),
+        manufacturer: packetConfigurationId > 0 ? packetBrand : toStr(raw.manufacturer),
         mfg_date: toStr(raw.mfg_date),
-        expiry_date: toStr(raw.expiry_date),
+        expiry_date: toStr(raw.expiry_date) || packetExpiry,
         storage_location: toStr(raw.storage_location),
         inspection_date: toStr(raw.inspection_date) || purchaseDate,
         quality_status: toStr(raw.quality_status) || (qtyRejected > 0 ? 'PARTIAL_ACCEPT' : 'PASSED'),
         rejection_reason: toStr(raw.rejection_reason),
         inspection_notes: toStr(raw.inspection_notes),
         selling_price: Math.max(0, toNum(raw.selling_price)),
+        seed_packet_configuration_id: packetConfigurationId > 0 ? packetConfigurationId : null,
+        seed_packet_count: packetCount,
+        seed_total_count: totalSeeds,
+        seed_packet_weight_g: packetWeightGrams,
+        seed_seeds_per_packet: seedsPerPacket,
+        seed_price_per_packet: packetPrice,
       });
     }
 
@@ -547,6 +708,13 @@ export function registerMasterAndPurchaseRoutes(app: Express): void {
             .prepare('SELECT id FROM products WHERE id = ? AND nursery_id = ?')
             .get(item.product_id, nurseryId);
           if (!product) throw new Error(`Product ID ${item.product_id} not found for this nursery.`);
+          if (item.seed_packet_configuration_id) {
+            const packetConfig = await db.prepare(
+              `SELECT id FROM seed_packet_configurations
+               WHERE id = ? AND product_id = ? AND supplier_id = ? AND nursery_id = ? AND is_active = 1`
+            ).get(item.seed_packet_configuration_id, item.product_id, supplierId, nurseryId);
+            if (!packetConfig) throw new Error('Seed packet configuration changed or no longer matches this purchase supplier.');
+          }
         }
 
         const purchaseNumber = await nextCode(purchaseType === 'PLANT' ? 'PLP' : 'PUR', 'purchases', 'purchase_number', nurseryId);
@@ -652,15 +820,23 @@ export function registerMasterAndPurchaseRoutes(app: Express): void {
             );
           const batchId = Number(batchRes.lastInsertRowid);
 
-          await db.prepare(
+          const purchaseItemRes = await db.prepare(
             `INSERT INTO purchase_items (
               nursery_id, purchase_id, product_id, plant_category, variety, plant_type, propagation_method,
               plant_height, plant_age, pot_size, root_condition, quality_grade, description,
-              qty_ordered, qty_received, qty_accepted, qty_rejected, qty_damaged, rate_per_unit,
+              qty_ordered, qty_received, qty_accepted, qty_rejected, qty_damaged,
+              entered_qty_ordered, entered_qty_received, entered_qty_accepted, entered_qty_rejected, entered_qty_damaged,
+              entered_unit, unit_factor, seed_packet_configuration_id, seed_packet_count, seed_total_count, rate_per_unit,
               discount, item_total, landed_cost_per_unit, lot_number, batch_number, brand, manufacturer,
               mfg_date, expiry_date, storage_location, inspection_date, quality_status,
               rejection_reason, inspection_notes, inventory_batch_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            ) VALUES (
+              ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+              ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+              ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+              ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+              ?, ?, ?, ?
+            )`
           ).run(
             nurseryId,
             purchaseId,
@@ -680,6 +856,16 @@ export function registerMasterAndPurchaseRoutes(app: Express): void {
             item.qty_accepted,
             item.qty_rejected,
             item.qty_damaged,
+            item.entered_qty_ordered,
+            item.entered_qty_received,
+            item.entered_qty_accepted,
+            item.entered_qty_rejected,
+            item.entered_qty_damaged,
+            item.entered_unit,
+            item.unit_factor,
+            item.seed_packet_configuration_id,
+            item.seed_packet_count,
+            item.seed_total_count,
             item.rate_per_unit,
             item.discount,
             item.item_total,
@@ -697,6 +883,37 @@ export function registerMasterAndPurchaseRoutes(app: Express): void {
             item.inspection_notes,
             batchId
           );
+          if (item.seed_packet_configuration_id && item.qty_accepted > 0) {
+            const packetLotRes = await db.prepare(
+              `INSERT INTO seed_packet_lots
+                (nursery_id, configuration_id, inventory_batch_id, purchase_item_id,
+                 packets_purchased, packet_weight_g, seeds_per_packet, purchase_price_per_packet)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+            ).run(
+              nurseryId,
+              item.seed_packet_configuration_id,
+              batchId,
+              Number(purchaseItemRes.lastInsertRowid),
+              item.seed_packet_count,
+              item.seed_packet_weight_g,
+              item.seed_seeds_per_packet,
+              item.seed_price_per_packet
+            );
+            await db.prepare(
+              `INSERT INTO seed_packet_transactions
+                (nursery_id, seed_packet_lot_id, transaction_type, seed_count, weight_g,
+                 reference_type, reference_id, notes, created_by)
+               VALUES (?, ?, 'PURCHASE', ?, ?, 'purchase', ?, ?, ?)`
+            ).run(
+              nurseryId,
+              Number(packetLotRes.lastInsertRowid),
+              item.seed_total_count,
+              item.qty_accepted,
+              purchaseId,
+              `Received ${item.seed_packet_count} seed packets for purchase ${purchaseNumber}.`,
+              req.user!.id
+            );
+          }
 
           if (item.qty_accepted > 0) {
             const txCode = await nextCode('TX', 'stock_transactions', 'tx_code', nurseryId);
@@ -756,25 +973,55 @@ export function registerMasterAndPurchaseRoutes(app: Express): void {
     const paymentMode = toStr(req.body?.payment_mode) || 'Cash';
     const referenceNo = toStr(req.body?.reference_no);
     const notes = toStr(req.body?.notes);
-    if (amount <= 0) {
-      res.status(400).json({ error: 'Payment amount must be positive.' });
+    const idempotencyKey = toStr(req.body?.idempotency_key);
+    if (!Number.isInteger(purchaseId) || purchaseId <= 0 || !Number.isFinite(amount) || amount <= 0 ||
+      !isValidIdempotencyKey(idempotencyKey)) {
+      res.status(400).json({ error: 'Provide a valid purchase, positive payment amount, and idempotency key.' });
       return;
     }
 
     try {
       const updated = await runInTransaction(async (db) => {
-        const purchase = await db.prepare('SELECT * FROM purchases WHERE id = ? AND nursery_id = ?').get(purchaseId, nurseryId) as
+        const purchase = await db.prepare('SELECT * FROM purchases WHERE id = ? AND nursery_id = ? FOR UPDATE').get(purchaseId, nurseryId) as
           | { id: number; supplier_id: number; total_amount: number; paid_amount: number; pending_amount: number; status: string; purchase_number: string }
           | undefined;
         if (!purchase) throw new Error('Purchase not found.');
+        const existing = await db.prepare(
+          `SELECT payment_number, purchase_id, payment_date, amount, payment_mode, reference_no
+           FROM purchase_payments WHERE nursery_id = ? AND idempotency_key = ? FOR UPDATE`
+        ).get<{
+          payment_number: string;
+          purchase_id: number;
+          payment_date: string;
+          amount: number;
+          payment_mode: string;
+          reference_no: string;
+        }>(nurseryId, idempotencyKey);
+        if (existing) {
+          if (Number(existing.purchase_id) !== purchaseId || Number(existing.amount) !== amount ||
+            existing.payment_date !== paymentDate || existing.payment_mode !== paymentMode ||
+            existing.reference_no !== referenceNo) {
+            throw new Error('This idempotency key was already used for a different payment.');
+          }
+          return {
+            payment_number: existing.payment_number,
+            paid_amount: purchase.paid_amount,
+            pending_amount: purchase.pending_amount,
+            status: purchase.status,
+            duplicate: true,
+          };
+        }
         if (purchase.status === 'CANCELLED') throw new Error('Cannot pay a cancelled purchase.');
-        if (amount > purchase.pending_amount + 0.01) throw new Error('Payment exceeds pending balance.');
+        if (amount > purchase.pending_amount) throw new Error('Payment exceeds pending balance.');
 
         const payNo = await nextCode('PPAY', 'purchase_payments', 'payment_number', nurseryId);
         await db.prepare(
-          `INSERT INTO purchase_payments (nursery_id, payment_number, purchase_id, supplier_id, payment_date, amount, payment_mode, reference_no, notes, created_by)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        ).run(nurseryId, payNo, purchaseId, purchase.supplier_id, paymentDate, amount, paymentMode, referenceNo, notes, (req.user?.id || null));
+          `INSERT INTO purchase_payments
+            (nursery_id, payment_number, purchase_id, supplier_id, payment_date, amount, payment_mode,
+             idempotency_key, reference_no, notes, created_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(nurseryId, payNo, purchaseId, purchase.supplier_id, paymentDate, amount, paymentMode,
+          idempotencyKey, referenceNo, notes, (req.user?.id || null));
 
         const newPaid = Number((purchase.paid_amount + amount).toFixed(2));
         const newPending = Math.max(0, Number((purchase.total_amount - newPaid).toFixed(2)));
@@ -787,9 +1034,9 @@ export function registerMasterAndPurchaseRoutes(app: Express): void {
           nurseryId
         );
         await logAudit((req.user?.id || null), 'PAYMENT', 'purchase', purchaseId, `Recorded supplier payment ${payNo} of ₹${amount}`);
-        return { payment_number: payNo, paid_amount: newPaid, pending_amount: newPending, status: newStatus };
+        return { payment_number: payNo, paid_amount: newPaid, pending_amount: newPending, status: newStatus, duplicate: false };
       });
-      res.status(201).json(updated);
+      res.status(updated.duplicate ? 200 : 201).json(updated);
     } catch (err) {
       sendTransactionError(res, err, 'Failed to record payment.');
     }
@@ -891,11 +1138,16 @@ export function registerMasterAndPurchaseRoutes(app: Express): void {
 
     let sql = `
       SELECT ib.*, p.name AS product_name, p.name_mr AS product_name_mr, p.product_code, p.product_type, p.min_stock_level, p.is_reusable,
+        spl.id AS seed_packet_lot_id, spl.packet_weight_g AS seed_packet_weight_g,
+        spl.seeds_per_packet, spl.packets_purchased, spl.purchase_price_per_packet AS seed_purchase_price_per_packet,
+        spc.crop_name AS seed_crop_name, spc.brand AS seed_brand,
         c.name AS category_name, c.name_mr AS category_name_mr, s.name AS supplier_name
       FROM inventory_batches ib
       JOIN products p ON p.id = ib.product_id AND p.nursery_id = ib.nursery_id
       JOIN categories c ON c.id = p.category_id AND c.nursery_id = p.nursery_id
       LEFT JOIN suppliers s ON s.id = ib.supplier_id AND s.nursery_id = ib.nursery_id
+      LEFT JOIN seed_packet_lots spl ON spl.inventory_batch_id = ib.id AND spl.nursery_id = ib.nursery_id
+      LEFT JOIN seed_packet_configurations spc ON spc.id = spl.configuration_id AND spc.nursery_id = spl.nursery_id
       WHERE ib.nursery_id = ? AND ib.status != 'CANCELLED'
     `;
     const params: (string | number)[] = [nurseryId];
@@ -993,7 +1245,7 @@ export function registerMasterAndPurchaseRoutes(app: Express): void {
 
     try {
       const result = await runInTransaction(async (db) => {
-        const batch = await db.prepare('SELECT * FROM inventory_batches WHERE id = ? AND nursery_id = ?').get(batchId, nurseryId) as
+        const batch = await db.prepare('SELECT * FROM inventory_batches WHERE id = ? AND nursery_id = ? FOR UPDATE').get(batchId, nurseryId) as
           | { id: number; product_id: number; available_qty: number; in_use_qty: number; damaged_qty: number; lost_qty: number; unit: string; unit_cost: number; source: string }
           | undefined;
         if (!batch) throw new Error('Inventory batch not found.');

@@ -67,6 +67,7 @@ const dict = {
   navStock: { en: 'Stock Management', mr: 'साठा व्यवस्थापन' },
   navAllStock: { en: 'All Stock', mr: 'सर्व साठा' },
   navSeeds: { en: 'Seeds', mr: 'बियाणे' },
+  navSeedPackets: { en: 'Seed Packets', mr: 'बियाणे पॅकेट' },
   navPlants: { en: 'Plants', mr: 'झाडे आणि रोपे' },
   navGrowingMaterials: { en: 'Growing Materials', mr: 'वाढ माध्यम' },
   navFertilizersChemicals: { en: 'Fertilizers & Chemicals', mr: 'खते व रसायने' },
@@ -77,6 +78,7 @@ const dict = {
   navLowStock: { en: 'Low Stock', mr: 'कमी साठा' },
   navExpiringStock: { en: 'Expiring Stock', mr: 'कालबाह्य साठा' },
   navProductMaster: { en: 'Product Master', mr: 'उत्पादन मास्टर' },
+  navUnits: { en: 'Units & Conversions', mr: 'एकक आणि रूपांतरण' },
 
   navPurchase: { en: 'Purchase Management', mr: 'खरेदी व्यवस्थापन' },
   navNewPurchase: { en: 'New Purchase', mr: 'नवीन खरेदी' },
@@ -91,10 +93,11 @@ const dict = {
   navProductionBatches: { en: 'Production Batches', mr: 'उत्पादन बॅचेस' },
   navReadyPlants: { en: 'Ready Plants', mr: 'तयार रोपे' },
 
-  navLabour: { en: 'Labour Management', mr: 'मजूर व्यवस्थापन' },
+  navLabour: { en: 'Labour & HR', mr: 'मजूर व कर्मचारी व्यवस्थापन' },
   navLabourList: { en: 'Labour List', mr: 'मजूर यादी' },
   navDailyLabour: { en: 'Daily Labour Entry', mr: 'दैनिक मजुरी नोंद' },
   navLabourPayments: { en: 'Labour Payments', mr: 'मजूर पेमेंट' },
+  navAttendance: { en: 'Attendance & Payroll', mr: 'हजेरी आणि पगार' },
 
   navExpenses: { en: 'Expense Management', mr: 'खर्च व्यवस्थापन' },
   navNewExpense: { en: 'New Expense', mr: 'नवीन खर्च' },
@@ -107,12 +110,14 @@ const dict = {
 
   navSalesBilling: { en: 'Sales & Billing', mr: 'विक्री आणि बिलिंग' },
   navNewInvoice: { en: 'New Invoice', mr: 'नवीन बिल' },
+  navAdvanceBookings: { en: 'Advance Bookings', mr: 'आगाऊ बुकिंग' },
   navAllInvoices: { en: 'All Invoices', mr: 'सर्व बिले' },
   navPayments: { en: 'Payments', mr: 'जमा रक्कम' },
   navOutstanding: { en: 'Outstanding', mr: 'येणे बाकी' },
   navSalesReturns: { en: 'Sales Returns', mr: 'विक्री परतावा' },
 
   navHarvest: { en: 'Harvest & Follow-up', mr: 'काढणी व पाठपुरावा' },
+  navTasks: { en: 'Daily Tasks', mr: 'दैनिक कामे' },
   navUpcomingHarvest: { en: 'Upcoming Harvest', mr: 'आगामी काढणी' },
   navTodayReminders: { en: "Today's Reminders", mr: 'आजची स्मरणपत्रे' },
   navOverdueFollowups: { en: 'Overdue Follow-ups', mr: 'थकित पाठपुरावा' },

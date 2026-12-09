@@ -50,6 +50,7 @@ authorized.
 | MySQL access | `server/db.ts` | `mysql2/promise` pool, `utf8mb4`, tenant request context, transactions, nursery workspace defaults, and local-file data directory. |
 | Schema | `schema.sql` | Defines nurseries and nursery IDs on tenant data tables, plus ERP, migration, backup, and update-history tables. |
 | Schema migrations | `server/migrations.ts` | Backfills legacy data into one nursery, adds tenant indexes/foreign keys and per-tenant business key constraints, and records migration history. |
+| Database schema guide | `docs/DATABASE_SCHEMA.md` | Documents runtime table groups, tenant relationships, HR/payroll constraints, and safe migration policy. |
 | Super Admin API | `server/routes/superAdmin.ts` | Nursery/user onboarding, status/credential management, and cross-nursery farmer/purchase analytics. |
 | Verified backups | `server/backup.ts` | Consistent MySQL table snapshots as JSON, SHA-256 checks, required-table checks, safe restore, and backup retention. |
 | Offline licensing | `server/licensing.ts` | Ed25519 verification, Installation ID binding, expiry and version checks, monotonic clock state, and signed revocation-list import. |
@@ -75,3 +76,14 @@ authorized.
 7. **Role-based access control:** Public registration is disabled. `super_admin`
    exclusively provisions nursery and user accounts and accesses aggregate data;
    `nursery_admin` and `nursery_user` requests are restricted to their active tenant.
+
+## 4. HR, Attendance, and Payroll
+
+HR uses tenant-owned `users` and `labour` records as the only worker identities.
+Attendance, salary profiles/history, monthly attendance summaries, payroll
+snapshots, approvals, and idempotent payments are connected through those
+records and enforced with tenant-scoped keys. Payroll and salary data are
+restricted to nursery administrators; attendance users can record and view
+attendance without receiving wage fields. See
+[the database schema guide](./DATABASE_SCHEMA.md) for table relationships and
+the current leave/holiday policy boundary.

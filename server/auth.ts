@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
 import { getDb, logAudit, runWithNurseryContext } from './db.ts';
+import { hasValidPasswordLength } from './passwordPolicy.ts';
 
 function getSessionSecret(): string {
   const envSecret = process.env.SESSION_SECRET?.trim();
@@ -11,12 +12,16 @@ function getSessionSecret(): string {
 }
 
 export function hashPassword(password: string): string {
+  if (password.length > 1024) {
+    throw new Error('Password is too long.');
+  }
   const salt = crypto.randomBytes(16).toString('hex');
   const derived = crypto.scryptSync(password, salt, 64).toString('hex');
   return `${salt}:${derived}`;
 }
 
 export function verifyPassword(password: string, storedHash: string): boolean {
+  if (password.length > 1024) return false;
   const parts = storedHash.split(':');
   if (parts.length !== 2) return false;
   const [salt, hashHex] = parts;
@@ -93,6 +98,9 @@ const loginAttempts = new Map<string, { count: number; resetAt: number }>();
 
 export function checkRateLimit(ip: string): boolean {
   const now = Date.now();
+  for (const [attemptIp, entry] of loginAttempts) {
+    if (now > entry.resetAt) loginAttempts.delete(attemptIp);
+  }
   const entry = loginAttempts.get(ip);
   if (!entry || now > entry.resetAt) {
     loginAttempts.set(ip, { count: 1, resetAt: now + 15 * 60 * 1000 });
@@ -217,7 +225,7 @@ export async function ensureSuperAdmin(): Promise<void> {
   const password = process.env.SUPER_ADMIN_PASSWORD ?? '';
   const name = process.env.SUPER_ADMIN_NAME?.trim() || 'Super Admin';
   const email = process.env.SUPER_ADMIN_EMAIL?.trim().toLowerCase() || null;
-  if (!/^[a-z0-9._-]{3,255}$/.test(username) || password.length < 12) {
+  if (!/^[a-z0-9._-]{3,255}$/.test(username) || !hasValidPasswordLength(password)) {
     throw new Error(
       'No Super Admin exists. Configure SUPER_ADMIN_USERNAME and a SUPER_ADMIN_PASSWORD of at least 12 characters.'
     );

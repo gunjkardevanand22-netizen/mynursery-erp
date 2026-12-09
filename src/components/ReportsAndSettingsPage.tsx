@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Download, Printer, ShieldCheck, DatabaseBackup, CheckCheck, RotateCcw } from 'lucide-react';
-import { apiFetch, exportToCsv, formatDate, formatINR, formatNumber, getAuthToken, todayISO } from '../lib/api.ts';
+import { apiFetch, exportToCsv, exportToExcel, formatDate, formatINR, formatNumber, getAuthToken, todayISO } from '../lib/api.ts';
 import { getProductTypeLabel, getStatusLabel, tr, type Lang } from '../i18n/translations.ts';
 import { ConfirmDialog, PWAInstallButton } from './PWAComponents.tsx';
 
@@ -17,6 +17,14 @@ export const ReportsAndSettingsPage: React.FC<{
   const [from, setFrom] = useState(todayISO().slice(0, 8) + '01');
   const [to, setTo] = useState(todayISO());
   const [rep, setRep] = useState<Record<string, unknown> | null>(null);
+  const [exportingExcel, setExportingExcel] = useState(false);
+  const [reportFilters, setReportFilters] = useState({ farmer_id: '', supplier_id: '', product_id: '', category_id: '' });
+  const [reportOptions, setReportOptions] = useState<{
+    farmers: Array<{ id: number; name: string }>;
+    suppliers: Array<{ id: number; name: string }>;
+    products: Array<{ id: number; name: string }>;
+    categories: Array<{ id: number; name: string }>;
+  }>({ farmers: [], suppliers: [], products: [], categories: [] });
 
   // Notifications
   const [notifications, setNotifications] = useState<Array<Record<string, unknown>>>([]);
@@ -33,8 +41,24 @@ export const ReportsAndSettingsPage: React.FC<{
 
   const loadReports = async () => {
     try {
-      const res = await apiFetch<Record<string, unknown>>(`/api/reports?from=${from}&to=${to}`);
+      const params = new URLSearchParams({ from, to });
+      Object.entries(reportFilters).forEach(([key, value]) => {
+        if (value) params.set(key, value);
+      });
+      const [res, farmerData, supplierData, productData, categoryData] = await Promise.all([
+        apiFetch<Record<string, unknown>>(`/api/reports?${params.toString()}`),
+        apiFetch<{ farmers: Array<{ id: number; name: string }> }>('/api/farmers'),
+        apiFetch<{ suppliers: Array<{ id: number; name: string }> }>('/api/suppliers'),
+        apiFetch<{ products: Array<{ id: number; name: string }> }>('/api/products?active=1'),
+        apiFetch<{ categories: Array<{ id: number; name: string }> }>('/api/categories'),
+      ]);
       setRep(res);
+      setReportOptions({
+        farmers: farmerData.farmers,
+        suppliers: supplierData.suppliers,
+        products: productData.products,
+        categories: categoryData.categories,
+      });
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to load reports');
     }
@@ -165,40 +189,114 @@ export const ReportsAndSettingsPage: React.FC<{
       ['wastage', lang === 'mr' ? 'नासाडी / नुकसान' : 'Wastage Reports'],
     ];
 
-    const exportCurrentReport = () => {
+    const currentReportData = () => {
       if (subView === 'stock') {
-        exportToCsv(
-          'source-plant-stock.csv',
-          ['Plant', 'Variety', 'Purchased', 'Nursery Produced', 'Total Qty', 'Stock Value'],
-          sourcePlantStock.map((r) => [String(r.name), String(r.variety), Number(r.purchased_qty), Number(r.produced_qty), Number(r.total_qty), Number(r.total_value)])
-        );
-      } else if (subView === 'sales') {
-        exportToCsv(
-          'sales-by-product.csv',
-          ['Product', 'Source', 'Qty Sold', 'Revenue', 'COGS', 'Gross Profit'],
-          salesByProduct.map((r) => [String(r.name), String(r.source), Number(r.qty_sold), Number(r.revenue), Number(r.cogs), Number(r.revenue) - Number(r.cogs)])
-        );
-      } else if (subView === 'production') {
-        exportToCsv(
-          'production-costing.csv',
-          ['Batch', 'Crop', 'Sowing Date', 'Stage', 'Germ %', 'Ready Qty', 'Batch Cost', 'Cost Per Plant'],
-          productionReport.map((r) => [String(r.batch_code), String(r.crop_name), String(r.sowing_date), String(r.stage), Number(r.germination_rate), Number(r.final_ready_qty), Number(r.total_batch_cost), Number(r.cost_per_good_plant)])
-        );
-      } else {
-        exportToCsv(
-          'financial-pnl.csv',
-          ['Metric', 'Amount'],
-          [
+        return {
+          filename: 'source-plant-stock',
+          headers: ['Plant', 'Variety', 'Purchased', 'Nursery Produced', 'Total Qty', 'Stock Value'],
+          rows: sourcePlantStock.map((r) => [String(r.name), String(r.variety), Number(r.purchased_qty), Number(r.produced_qty), Number(r.total_qty), Number(r.total_value)]),
+        };
+      }
+      if (subView === 'sales') {
+        return {
+          filename: 'sales-by-product',
+          headers: ['Product', 'Source', 'Qty Sold', 'Revenue', 'COGS', 'Gross Profit'],
+          rows: salesByProduct.map((r) => [String(r.name), String(r.source), Number(r.qty_sold), Number(r.revenue), Number(r.cogs), Number(r.revenue) - Number(r.cogs)]),
+        };
+      }
+      if (subView === 'production') {
+        return {
+          filename: 'production-costing',
+          headers: ['Batch', 'Crop', 'Sowing Date', 'Stage', 'Germ %', 'Ready Qty', 'Batch Cost', 'Cost Per Plant'],
+          rows: productionReport.map((r) => [String(r.batch_code), String(r.crop_name), String(r.sowing_date), String(r.stage), Number(r.germination_rate), Number(r.final_ready_qty), Number(r.total_batch_cost), Number(r.cost_per_good_plant)]),
+        };
+      }
+      if (subView === 'purchase') {
+        return {
+          filename: 'purchases-by-supplier',
+          headers: ['Supplier', 'Village', 'Purchase Count', 'Total Purchased', 'Paid', 'Outstanding'],
+          rows: purchaseBySupplier.map((r) => [String(r.name), String(r.village || ''), Number(r.purchase_count), Number(r.total_purchased), Number(r.total_paid), Number(r.outstanding)]),
+        };
+      }
+      if (subView === 'farmers') {
+        return {
+          filename: 'farmers-and-outstanding',
+          headers: ['Farmer', 'Mobile', 'Village', 'Invoice Count', 'Total Spent', 'Paid', 'Outstanding'],
+          rows: topFarmers.map((r) => [String(r.name), String(r.mobile), String(r.village || ''), Number(r.invoice_count), Number(r.total_spent), Number(r.total_paid), Number(r.outstanding)]),
+        };
+      }
+      if (subView === 'labour') {
+        return {
+          filename: 'labour-cost-and-wages',
+          headers: ['Worker', 'Work Type', 'Days', 'Earned', 'Paid', 'Pending'],
+          rows: labourReport.map((r) => [String(r.name), String(r.work_type), Number(r.total_days), Number(r.total_earned), Number(r.total_paid), Number(r.total_pending)]),
+        };
+      }
+      if (subView === 'wastage') {
+        const rows = Object.entries(wastage).flatMap(([category, entries]) => entries.map((row) => [
+          category,
+          String(row.product_name ?? row.name ?? ''),
+          String(row.purchase_number ?? row.batch_code ?? row.reference ?? ''),
+          String(row.purchase_date ?? row.activity_date ?? row.created_at ?? ''),
+          Number(row.qty_rejected ?? row.qty_damaged ?? row.quantity ?? 0),
+          String(row.rejection_reason ?? row.reason ?? ''),
+        ]));
+        return {
+          filename: 'wastage-and-damage',
+          headers: ['Category', 'Item', 'Reference', 'Date', 'Quantity', 'Reason'],
+          rows,
+        };
+      }
+      return {
+        filename: 'financial-pnl',
+        headers: ['Metric', 'Amount'],
+        rows: [
             ['Revenue', pnl.revenue],
             ['COGS', pnl.cogs],
             ['Gross Profit', pnl.gross_profit],
             ['Operating Expenses', pnl.operating_expenses],
             ['General Labour', pnl.general_labour],
             ['Net Profit', pnl.net_profit],
-          ]
-        );
+        ],
+      };
+    };
+    const exportCurrentReport = () => {
+      const report = currentReportData();
+      exportToCsv(`${report.filename}.csv`, report.headers, report.rows);
+    };
+    const exportCurrentExcel = async () => {
+      const report = currentReportData();
+      setExportingExcel(true);
+      try {
+        await exportToExcel(`${report.filename}.xlsx`, report.headers, report.rows, subView);
+        notify('success', 'Excel report downloaded.');
+      } catch (error) {
+        notify('error', error instanceof Error ? error.message : 'Excel export failed.');
+      } finally {
+        setExportingExcel(false);
       }
     };
+
+    const filterFields: Array<{
+      key: keyof typeof reportFilters;
+      label: string;
+      options: Array<{ id: number; name: string }>;
+    }> = subView === 'sales'
+      ? [
+          { key: 'farmer_id', label: lang === 'mr' ? 'शेतकरी' : 'Farmer', options: reportOptions.farmers },
+          { key: 'product_id', label: lang === 'mr' ? 'उत्पादन' : 'Product', options: reportOptions.products },
+          { key: 'category_id', label: lang === 'mr' ? 'वर्ग' : 'Category', options: reportOptions.categories },
+        ]
+      : subView === 'purchase'
+        ? [{ key: 'supplier_id', label: lang === 'mr' ? 'पुरवठादार' : 'Supplier', options: reportOptions.suppliers }]
+        : subView === 'stock' || subView === 'production'
+          ? [
+              { key: 'product_id', label: lang === 'mr' ? 'उत्पादन' : 'Product', options: reportOptions.products },
+              { key: 'category_id', label: lang === 'mr' ? 'वर्ग' : 'Category', options: reportOptions.categories },
+            ]
+          : subView === 'farmers'
+            ? [{ key: 'farmer_id', label: lang === 'mr' ? 'शेतकरी' : 'Farmer', options: reportOptions.farmers }]
+            : [];
 
     return (
       <div className="space-y-5">
@@ -221,12 +319,34 @@ export const ReportsAndSettingsPage: React.FC<{
               <Download className="w-3.5 h-3.5" />
               <span>{tr('exportCsv', lang)}</span>
             </button>
+            <button type="button" onClick={exportCurrentExcel} disabled={exportingExcel} aria-busy={exportingExcel} className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium disabled:cursor-wait disabled:opacity-60">
+              <Download className="w-3.5 h-3.5" />
+              <span>{exportingExcel ? 'Preparing Excel...' : 'Excel'}</span>
+            </button>
             <button type="button" onClick={() => window.print()} className="inline-flex items-center gap-1 rounded-lg bg-green-700 px-3 py-2 text-xs font-semibold text-white">
               <Printer className="w-3.5 h-3.5" />
               <span>{tr('printPdf', lang)}</span>
             </button>
           </div>
         </div>
+
+        {filterFields.length > 0 && (
+          <div className="no-print grid grid-cols-1 gap-3 rounded-xl border border-slate-200 bg-white p-3 sm:grid-cols-2 lg:grid-cols-3">
+            {filterFields.map((field) => (
+              <label key={field.key} className="text-xs font-medium text-slate-600">
+                <span className="mb-1 block">{field.label}</span>
+                <select
+                  value={reportFilters[field.key]}
+                  onChange={(event) => setReportFilters((current) => ({ ...current, [field.key]: event.target.value }))}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                >
+                  <option value="">{lang === 'mr' ? 'सर्व' : `All ${field.label.toLowerCase()}s`}</option>
+                  {field.options.map((option) => <option key={option.id} value={option.id}>{option.name}</option>)}
+                </select>
+              </label>
+            ))}
+          </div>
+        )}
 
         <div className="no-print flex items-center gap-1 overflow-x-auto pb-1 border-b border-slate-200">
           {reportTabs.map(([k, label]) => (
@@ -754,6 +874,19 @@ export const ReportsAndSettingsPage: React.FC<{
               <label className="block text-xs font-medium text-slate-700 mb-1">GST Number</label>
               <input type="text" value={String(settings.gst_number ?? '')} onChange={(e) => setSettings({ ...settings, gst_number: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
             </div>
+            <div className="md:col-span-2">
+              <label className="block text-xs font-medium text-slate-700 mb-1">Nursery Logo URL</label>
+              <input type="url" value={String(settings.logo_url ?? '')} onChange={(e) => setSettings({ ...settings, logo_url: e.target.value })} placeholder="https://example.com/nursery-logo.png" className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+              <p className="mt-1 text-[11px] text-slate-500">Use a public HTTPS image URL. The logo appears on printed invoices.</p>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">UPI ID for invoice QR</label>
+              <input type="text" value={String(settings.upi_id ?? '')} onChange={(e) => setSettings({ ...settings, upi_id: e.target.value })} placeholder="nursery@bank" className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono" />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">UPI Payee Name</label>
+              <input type="text" value={String(settings.upi_payee_name ?? '')} onChange={(e) => setSettings({ ...settings, upi_payee_name: e.target.value })} placeholder="Nursery name" className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+            </div>
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">Default Language</label>
               <select value={String(settings.default_language ?? 'en')} onChange={(e) => setSettings({ ...settings, default_language: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white">
@@ -793,7 +926,7 @@ export const ReportsAndSettingsPage: React.FC<{
               <span>Change My Password</span>
             </div>
             <input type="password" required placeholder="Current Password" value={pwdForm.current_password} onChange={(e) => setPwdForm({ ...pwdForm, current_password: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
-            <input type="password" required minLength={6} placeholder="New Password (6+ chars)" value={pwdForm.new_password} onChange={(e) => setPwdForm({ ...pwdForm, new_password: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+            <input type="password" required minLength={12} placeholder="New Password (12+ chars)" value={pwdForm.new_password} onChange={(e) => setPwdForm({ ...pwdForm, new_password: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
             <button type="submit" className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white">Update Password</button>
           </form>
 
