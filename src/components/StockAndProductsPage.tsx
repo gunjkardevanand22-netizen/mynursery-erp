@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Search, Plus, Download, PackageCheck, RefreshCw } from 'lucide-react';
-import { apiFetch, exportToCsv, formatDate, formatINR, formatNumber, todayISO } from '../lib/api.ts';
+import { ApiError, apiFetch, exportToCsv, formatDate, formatINR, formatNumber, todayISO } from '../lib/api.ts';
 import { getProductTypeLabel, getStatusLabel, tr, type Lang } from '../i18n/translations.ts';
 import { UnitsManagementPage } from './UnitsManagementPage.tsx';
 
@@ -257,6 +257,21 @@ export const StockAndProductsPage: React.FC<{
       setShowProdModal(false);
       loadData();
     } catch (err) {
+      if (editingProd && err instanceof ApiError && err.queuedMutationId) {
+        const category = categories.find((item) => item.id === prodForm.category_id);
+        setProducts((current) => current.map((product) => product.id === editingProd.id
+          ? {
+              ...product,
+              ...prodForm,
+              category_name: category?.name ?? product.category_name,
+              category_name_mr: category?.name_mr ?? product.category_name_mr,
+              is_reusable: prodForm.is_reusable ? 1 : 0,
+            }
+          : product));
+        setShowProdModal(false);
+        notify('success', err.message);
+        return;
+      }
       notify('error', err instanceof Error ? err.message : 'Save failed');
     }
   };

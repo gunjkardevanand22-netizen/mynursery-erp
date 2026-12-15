@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
   LayoutDashboard,
   Boxes,
@@ -23,32 +23,67 @@ import {
   LogOut,
   Plus,
 } from 'lucide-react';
-import { apiFetch, setAuthToken } from './lib/api.ts';
+import { apiFetch, getAuthToken, setAuthToken, synchronizeOfflineMutations } from './lib/api.ts';
+import { restorePersistedAuthUser } from './lib/authSession.ts';
+import {
+  clearOfflineSession,
+  getOfflineSessionsForUser,
+  saveOfflineSession,
+  setOfflineCacheScope,
+} from './lib/offlineStore.ts';
 import { tr, type Lang, type TranslationKey } from './i18n/translations.ts';
 import { LoginScreen, type AuthUser } from './components/LoginScreen.tsx';
-import { SuperAdminDashboard } from './components/SuperAdminDashboard.tsx';
-import {
-  LicenseActivationScreen,
-  type LicenseStatusResponse,
-} from './components/LicenseActivationScreen.tsx';
-import { DashboardPage } from './components/DashboardPage.tsx';
-import { StockAndProductsPage } from './components/StockAndProductsPage.tsx';
-import { PurchaseAndSuppliersPage } from './components/PurchaseAndSuppliersPage.tsx';
-import { ProductionPage } from './components/ProductionPage.tsx';
-import { LabourAndExpensesPage } from './components/LabourAndExpensesPage.tsx';
-import { AttendancePayrollPage } from './components/AttendancePayrollPage.tsx';
-import { SeedPacketsManagementPage } from './components/SeedPacketsManagementPage.tsx';
-import { SalesBillingAndFarmersPage } from './components/SalesBillingAndFarmersPage.tsx';
-import { BookingsPage } from './components/BookingsPage.tsx';
-import { TasksPage } from './components/TasksPage.tsx';
-import { HarvestRemindersPage } from './components/HarvestRemindersPage.tsx';
-import { ReportsAndSettingsPage } from './components/ReportsAndSettingsPage.tsx';
+import type { LicenseStatusResponse } from './components/LicenseActivationScreen.tsx';
 import {
   OfflineBanner,
   PWAInstallButton,
+  SyncStatusIndicator,
   ToastContainer,
   type ToastMessage,
 } from './components/PWAComponents.tsx';
+
+const SuperAdminDashboard = lazy(() =>
+  import('./components/SuperAdminDashboard.tsx').then(({ SuperAdminDashboard: Component }) => ({ default: Component }))
+);
+const LicenseActivationScreen = lazy(() =>
+  import('./components/LicenseActivationScreen.tsx').then(({ LicenseActivationScreen: Component }) => ({ default: Component }))
+);
+const DashboardPage = lazy(() =>
+  import('./components/DashboardPage.tsx').then(({ DashboardPage: Component }) => ({ default: Component }))
+);
+const StockAndProductsPage = lazy(() =>
+  import('./components/StockAndProductsPage.tsx').then(({ StockAndProductsPage: Component }) => ({ default: Component }))
+);
+const PurchaseAndSuppliersPage = lazy(() =>
+  import('./components/PurchaseAndSuppliersPage.tsx').then(({ PurchaseAndSuppliersPage: Component }) => ({ default: Component }))
+);
+const ProductionPage = lazy(() =>
+  import('./components/ProductionPage.tsx').then(({ ProductionPage: Component }) => ({ default: Component }))
+);
+const LabourAndExpensesPage = lazy(() =>
+  import('./components/LabourAndExpensesPage.tsx').then(({ LabourAndExpensesPage: Component }) => ({ default: Component }))
+);
+const AttendancePayrollPage = lazy(() =>
+  import('./components/AttendancePayrollPage.tsx').then(({ AttendancePayrollPage: Component }) => ({ default: Component }))
+);
+const SeedPacketsManagementPage = lazy(() =>
+  import('./components/SeedPacketsManagementPage.tsx').then(({ SeedPacketsManagementPage: Component }) => ({ default: Component }))
+);
+const SalesBillingAndFarmersPage = lazy(() =>
+  import('./components/SalesBillingAndFarmersPage.tsx').then(({ SalesBillingAndFarmersPage: Component }) => ({ default: Component }))
+);
+const BookingsPage = lazy(() =>
+  import('./components/BookingsPage.tsx').then(({ BookingsPage: Component }) => ({ default: Component }))
+);
+const TasksPage = lazy(() =>
+  import('./components/TasksPage.tsx').then(({ TasksPage: Component }) => ({ default: Component }))
+);
+const HarvestRemindersPage = lazy(() =>
+  import('./components/HarvestRemindersPage.tsx').then(({ HarvestRemindersPage: Component }) => ({ default: Component }))
+);
+const ReportsAndSettingsPage = lazy(() =>
+  import('./components/ReportsAndSettingsPage.tsx').then(({ ReportsAndSettingsPage: Component }) => ({ default: Component }))
+);
 
 type SectionId =
   | 'dashboard'
@@ -212,6 +247,19 @@ const NAV_GROUPS: NavGroupConfig[] = [
   },
 ];
 
+async function isBackendReachable(): Promise<boolean> {
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 3000);
+  try {
+    const response = await fetch('/health', { cache: 'no-store', signal: controller.signal });
+    return response.ok;
+  } catch {
+    return false;
+  } finally {
+    window.clearTimeout(timeout);
+  }
+}
+
 export default function App() {
   const [authStatusLoading, setAuthStatusLoading] = useState(true);
   const [licenseStatus, setLicenseStatus] = useState<LicenseStatusResponse | null>(null);
@@ -227,12 +275,15 @@ export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [unreadCount, setUnreadCount] = useState(0);
+  const [switchingNursery, setSwitchingNursery] = useState(false);
+  const [connectivityVersion, setConnectivityVersion] = useState(0);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const toastSeq = useRef(1);
 
   const notify = useCallback((type: 'success' | 'error', text: string) => {
     const id = toastSeq.current++;
-    setToasts((prev) => [...prev, { id, type, text }]);
+    const queuedOfflineSave = type === 'error' && text.startsWith('Saved on this device.');
+    setToasts((prev) => [...prev, { id, type: queuedOfflineSave ? 'success' : type, text }]);
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 4500);
@@ -244,7 +295,24 @@ export default function App() {
 
   const fetchAuthStatus = useCallback(async () => {
     setAuthStatusLoading(true);
+    const restoreSavedSession = async (backendReachable: boolean) => {
+      try {
+        const restoredUser = await restorePersistedAuthUser(backendReachable);
+        if (!restoredUser) return;
+        setUser(restoredUser);
+        if (restoredUser.nurseryName) setNurseryName(restoredUser.nurseryName);
+        if (restoredUser.language === 'mr' || restoredUser.language === 'en') {
+          setLang(restoredUser.language);
+        }
+      } catch (storageError) {
+        console.warn('[offline] Could not restore this device session:', storageError);
+      }
+    };
     try {
+      const backendReachable = typeof navigator !== 'undefined' && navigator.onLine
+        ? await isBackendReachable()
+        : false;
+      await restoreSavedSession(backendReachable);
       const lic = await apiFetch<LicenseStatusResponse>('/api/license/status').catch(() => null);
       if (lic) {
         setLicenseStatus(lic);
@@ -284,9 +352,47 @@ export default function App() {
     loadHeaderContext();
   }, [loadHeaderContext, section]);
 
+  useEffect(() => {
+    const onOnline = () => setConnectivityVersion((version) => version + 1);
+    const onSyncComplete = () => setConnectivityVersion((version) => version + 1);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('my-nursery-sync-complete', onSyncComplete);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('my-nursery-sync-complete', onSyncComplete);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!user || user.role === 'super_admin') return;
+    const synchronize = () => {
+      if (navigator.onLine) {
+        void synchronizeOfflineMutations(user.id).catch((error: unknown) => {
+          console.warn('[offline] Synchronization could not start:', error);
+        });
+      }
+    };
+    synchronize();
+    window.addEventListener('online', synchronize);
+    window.addEventListener('my-nursery-outbox-changed', synchronize);
+    const retryTimer = window.setInterval(synchronize, 30_000);
+    return () => {
+      window.removeEventListener('online', synchronize);
+      window.removeEventListener('my-nursery-outbox-changed', synchronize);
+      window.clearInterval(retryTimer);
+    };
+  }, [user?.id, user?.role]);
+
   const handleAuthenticated = (authedUser?: AuthUser | null) => {
     if (!authedUser) return;
     setUser(authedUser);
+    setOfflineCacheScope(authedUser);
+    const token = getAuthToken();
+    if (token) {
+      void saveOfflineSession(token, authedUser).catch((storageError: unknown) => {
+        console.warn('[offline] Could not save this device session:', storageError);
+      });
+    }
     if (authedUser.nurseryName) setNurseryName(authedUser.nurseryName);
     if (authedUser?.language === 'mr' || authedUser?.language === 'en') {
       setLang(authedUser.language);
@@ -295,10 +401,63 @@ export default function App() {
 
   const handleSignOut = () => {
     setAuthToken(null);
+    setOfflineCacheScope(null);
+    void clearOfflineSession().catch((storageError: unknown) => {
+      console.warn('[offline] Could not clear this device session:', storageError);
+    });
     setUser(null);
     setSection('dashboard');
     setSubView('overview');
     setMobileMenuOpen(false);
+  };
+
+  const switchNursery = async (nurseryId: number) => {
+    if (!user || nurseryId === user.nurseryId || switchingNursery) return;
+    setSwitchingNursery(true);
+    try {
+      if (!navigator.onLine) {
+        const assigned = user.nurseries?.some((nursery) => nursery.id === nurseryId);
+        const sessions = await getOfflineSessionsForUser(user.id);
+        const branchSession = sessions.find((session) => session.user.nurseryId === nurseryId);
+        if (!assigned || !branchSession) {
+          notify('error', 'This branch has not been saved on this device for offline use.');
+          return;
+        }
+        setAuthToken(branchSession.token);
+        setOfflineCacheScope(branchSession.user);
+        setUser({ ...user, ...branchSession.user, nurseries: user.nurseries });
+        if (branchSession.user.nurseryName) setNurseryName(branchSession.user.nurseryName);
+        setSection('dashboard');
+        setSubView('overview');
+        setMobileMenuOpen(false);
+        return;
+      }
+      const response = await apiFetch<{ token: string; user: AuthUser }>('/api/auth/switch-nursery', {
+        method: 'POST',
+        body: JSON.stringify({ nurseryId }),
+      });
+      const nextUser = {
+        ...user,
+        ...response.user,
+        mobile: response.user.mobile ?? user.mobile,
+        language: response.user.language ?? user.language,
+        nurseries: user.nurseries,
+      };
+      setAuthToken(response.token);
+      setOfflineCacheScope(nextUser);
+      void saveOfflineSession(response.token, nextUser).catch((storageError: unknown) => {
+        console.warn('[offline] Could not save this device session:', storageError);
+      });
+      setUser(nextUser);
+      if (response.user.nurseryName) setNurseryName(response.user.nurseryName);
+      setSection('dashboard');
+      setSubView('overview');
+      setMobileMenuOpen(false);
+    } catch (requestError) {
+      notify('error', requestError instanceof Error ? requestError.message : 'Could not switch nursery.');
+    } finally {
+      setSwitchingNursery(false);
+    }
   };
 
   const navigateTo = useCallback((nextSection: string, nextSub?: string) => {
@@ -324,17 +483,19 @@ export default function App() {
     return (
       <>
         <OfflineBanner lang={lang} />
-        <LicenseActivationScreen
-          status={licenseStatus}
-          lang={lang}
-          onChangeLang={setLang}
-          onActivated={(nextStatus) => {
-            setLicenseStatus(nextStatus);
-            if (nextStatus.valid) {
-              fetchAuthStatus();
-            }
-          }}
-        />
+        <Suspense fallback={<div className="min-h-screen bg-slate-50" />}>
+          <LicenseActivationScreen
+            status={licenseStatus}
+            lang={lang}
+            onChangeLang={setLang}
+            onActivated={(nextStatus) => {
+              setLicenseStatus(nextStatus);
+              if (nextStatus.valid) {
+                fetchAuthStatus();
+              }
+            }}
+          />
+        </Suspense>
       </>
     );
   }
@@ -354,12 +515,14 @@ export default function App() {
 
   if (user.role === 'super_admin') {
     return (
-      <SuperAdminDashboard
-        user={user}
-        lang={lang}
-        onChangeLang={setLang}
-        onSignOut={handleSignOut}
-      />
+      <Suspense fallback={<div className="min-h-screen bg-slate-50" />}>
+        <SuperAdminDashboard
+          user={user}
+          lang={lang}
+          onChangeLang={setLang}
+          onSignOut={handleSignOut}
+        />
+      </Suspense>
     );
   }
 
@@ -367,7 +530,9 @@ export default function App() {
 
   const renderNavItems = (isMobileDrawer: boolean) => (
     <nav className="flex-1 overflow-y-auto py-3 px-2 space-y-1">
-      {NAV_GROUPS.map((group) => {
+      {NAV_GROUPS
+        .filter((group) => user.role !== 'nursery_staff' || group.id !== 'reports')
+        .map((group) => {
         const Icon = group.icon;
         const isActive = section === group.id;
         const children = group.children?.filter((child) =>
@@ -570,6 +735,20 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <SyncStatusIndicator userId={user.id} lang={lang} />
+            {(user.nurseries?.length ?? 0) > 1 && (
+              <select
+                aria-label={lang === 'mr' ? 'सध्याची नर्सरी' : 'Current nursery'}
+                className="max-w-[150px] rounded-lg border border-slate-300 bg-white px-2 py-2 text-xs font-medium text-slate-700 sm:max-w-[220px]"
+                value={user.nurseryId ?? ''}
+                disabled={switchingNursery}
+                onChange={(event) => void switchNursery(Number(event.target.value))}
+              >
+                {user.nurseries!.map((nursery) => (
+                  <option key={nursery.id} value={nursery.id}>{nursery.name}</option>
+                ))}
+              </select>
+            )}
             <button
               type="button"
               onClick={() => navigateTo('sales', 'new_invoice')}
@@ -610,106 +789,108 @@ export default function App() {
         </header>
 
         {/* Active Page Body */}
-        <main className="flex-1 p-3 sm:p-5 lg:p-6 pb-20 md:pb-8 max-w-[1440px] w-full mx-auto">
-          {section === 'dashboard' && <DashboardPage lang={lang} onNavigate={navigateTo} />}
+        <main key={`${user.nurseryId}:${connectivityVersion}`} className="flex-1 p-3 sm:p-5 lg:p-6 pb-20 md:pb-8 max-w-[1440px] w-full mx-auto">
+          <Suspense fallback={<div className="min-h-48 flex items-center justify-center text-sm text-slate-600">{tr('loading', lang)}</div>}>
+            {section === 'dashboard' && <DashboardPage lang={lang} onNavigate={navigateTo} />}
 
-          {section === 'stock' && subView === 'seed_packets' && (
-            <SeedPacketsManagementPage user={user} lang={lang} notify={notify} />
-          )}
+            {section === 'stock' && subView === 'seed_packets' && (
+              <SeedPacketsManagementPage user={user} lang={lang} notify={notify} />
+            )}
 
-          {section === 'stock' && subView !== 'seed_packets' && (
-            <StockAndProductsPage
-              lang={lang}
-              subView={subView}
-              onSubViewChange={setSubView}
-              notify={notify}
-            />
-          )}
+            {section === 'stock' && subView !== 'seed_packets' && (
+              <StockAndProductsPage
+                lang={lang}
+                subView={subView}
+                onSubViewChange={setSubView}
+                notify={notify}
+              />
+            )}
 
-          {section === 'purchase' && (
-            <PurchaseAndSuppliersPage
-              lang={lang}
-              subView={subView}
-              onSubViewChange={setSubView}
-              notify={notify}
-            />
-          )}
+            {section === 'purchase' && (
+              <PurchaseAndSuppliersPage
+                lang={lang}
+                subView={subView}
+                onSubViewChange={setSubView}
+                notify={notify}
+              />
+            )}
 
-          {section === 'production' && (
-            <ProductionPage
-              lang={lang}
-              subView={subView}
-              onSubViewChange={setSubView}
-              notify={notify}
-            />
-          )}
+            {section === 'production' && (
+              <ProductionPage
+                lang={lang}
+                subView={subView}
+                onSubViewChange={setSubView}
+                notify={notify}
+              />
+            )}
 
-          {section === 'labour' && subView !== 'attendance' && (
-            <LabourAndExpensesPage
-              mode="labour"
-              lang={lang}
-              isAdmin={user.role === 'nursery_admin'}
-              subView={subView}
-              onSubViewChange={setSubView}
-              notify={notify}
-            />
-          )}
+            {section === 'labour' && subView !== 'attendance' && (
+              <LabourAndExpensesPage
+                mode="labour"
+                lang={lang}
+                isAdmin={user.role === 'nursery_admin'}
+                subView={subView}
+                onSubViewChange={setSubView}
+                notify={notify}
+              />
+            )}
 
-          {section === 'labour' && subView === 'attendance' && (
-            <AttendancePayrollPage user={user} lang={lang} notify={notify} />
-          )}
+            {section === 'labour' && subView === 'attendance' && (
+              <AttendancePayrollPage user={user} lang={lang} notify={notify} />
+            )}
 
-          {section === 'expenses' && (
-            <LabourAndExpensesPage
-              mode="expenses"
-              lang={lang}
-              isAdmin={user.role === 'nursery_admin'}
-              subView={subView}
-              onSubViewChange={setSubView}
-              notify={notify}
-            />
-          )}
+            {section === 'expenses' && (
+              <LabourAndExpensesPage
+                mode="expenses"
+                lang={lang}
+                isAdmin={user.role === 'nursery_admin'}
+                subView={subView}
+                onSubViewChange={setSubView}
+                notify={notify}
+              />
+            )}
 
-          {section === 'sales' && subView === 'bookings' && (
-            <BookingsPage
-              lang={lang}
-              onOpenInvoices={() => setSubView('all_invoices')}
-              notify={notify}
-            />
-          )}
+            {section === 'sales' && subView === 'bookings' && (
+              <BookingsPage
+                lang={lang}
+                onOpenInvoices={() => setSubView('all_invoices')}
+                notify={notify}
+              />
+            )}
 
-          {(section === 'sales' || section === 'farmers') && !(section === 'sales' && subView === 'bookings') && (
-            <SalesBillingAndFarmersPage
-              mode={section === 'farmers' ? 'farmers' : 'sales'}
-              lang={lang}
-              subView={subView}
-              onSubViewChange={setSubView}
-              notify={notify}
-            />
-          )}
+            {(section === 'sales' || section === 'farmers') && !(section === 'sales' && subView === 'bookings') && (
+              <SalesBillingAndFarmersPage
+                mode={section === 'farmers' ? 'farmers' : 'sales'}
+                lang={lang}
+                subView={subView}
+                onSubViewChange={setSubView}
+                notify={notify}
+              />
+            )}
 
-          {section === 'harvest' && (
-            <HarvestRemindersPage
-              lang={lang}
-              subView={subView}
-              onSubViewChange={setSubView}
-              notify={notify}
-            />
-          )}
+            {section === 'harvest' && (
+              <HarvestRemindersPage
+                lang={lang}
+                subView={subView}
+                onSubViewChange={setSubView}
+                notify={notify}
+              />
+            )}
 
-          {section === 'tasks' && <TasksPage user={user} lang={lang} notify={notify} />}
+            {section === 'tasks' && <TasksPage user={user} lang={lang} notify={notify} />}
 
-          {(section === 'reports' || section === 'notifications' || section === 'settings') && (
-            <ReportsAndSettingsPage
-              mode={section}
-              role={user.role}
-              lang={lang}
-              onChangeLang={setLang}
-              subView={subView}
-              onSubViewChange={setSubView}
-              notify={notify}
-            />
-          )}
+            {(section === 'reports' || section === 'notifications' || section === 'settings') && (
+              <ReportsAndSettingsPage
+                mode={section}
+                role={user.role}
+                lang={lang}
+                onChangeLang={setLang}
+                subView={subView}
+                onSubViewChange={setSubView}
+                notify={notify}
+              />
+            )}
+          </Suspense>
         </main>
 
         {/* Compact Mobile Bottom Navigation Bar */}

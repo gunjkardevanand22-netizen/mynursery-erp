@@ -55,7 +55,8 @@ async function startServer() {
       return;
     }
     res.setHeader('Access-Control-Allow-Origin', origin);
-    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, Idempotency-Key, X-Client-Edited-At, X-Client-Device-Id');
+    res.setHeader('Access-Control-Expose-Headers', 'X-Server-Time');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     res.setHeader('Access-Control-Max-Age', '600');
     res.vary('Origin');
@@ -63,6 +64,10 @@ async function startServer() {
       res.sendStatus(204);
       return;
     }
+    next();
+  });
+  app.use((_req, res, next) => {
+    res.setHeader('X-Server-Time', String(Date.now()));
     next();
   });
   app.use(express.json({ limit: '4mb' }));
@@ -139,6 +144,7 @@ async function startServer() {
       { registerHrRoutes },
       { registerSeedPacketRoutes },
       { registerDashboardReportsSettingsRoutes },
+      { idempotentTenantWrite },
     ] = await Promise.all([
       import('./server/backup.ts'),
       import('./server/licensing.ts'),
@@ -153,6 +159,7 @@ async function startServer() {
       import('./server/routes/hr.ts'),
       import('./server/routes/seedPackets.ts'),
       import('./server/routes/dashboardReportsSettings.ts'),
+      import('./server/offlineIdempotency.ts'),
     ]);
 
     await ensureSuperAdmin();
@@ -161,6 +168,7 @@ async function startServer() {
     // Licensing routes are registered before the activation gate so customers can view Installation ID & activate offline.
     registerLicenseRoutes(app);
     app.use('/api', requireActiveLicense);
+    app.use('/api', idempotentTenantWrite);
     registerAuthRoutes(app);
     registerSuperAdminRoutes(app);
     registerUpdateRoutes(app);

@@ -15,7 +15,7 @@ stores all nurseries in one MySQL database and isolates their records by `nurser
                               | localhost HTTP
 +-----------------------------v--------------------------------------+
 | Express Backend                                                    |
-| - Verifies identity and current nursery status on every request    |
+| - Verifies identity, nursery membership, and nursery status         |
 | - Scopes tenant CRUD by server-derived nursery_id                  |
 | - Restricts cross-tenant analytics and onboarding to super_admin   |
 | - Uses pooled utf8mb4 MySQL connections and InnoDB transactions    |
@@ -38,18 +38,20 @@ Application data directory (for local license/update files):
 ```
 
 The application requires the configured MySQL server to be reachable. Each
-authenticated tenant user's nursery ID is reloaded from the database, checked for
-active status, and placed in request context; client-provided tenant IDs are never
-trusted for tenant API scoping. Super Admin APIs are separate and explicitly
-authorized.
+authenticated tenant user's active nursery membership is reloaded from the
+database, checked for active status, and placed in request context;
+client-provided tenant IDs are never trusted for tenant API scoping. Owners may
+hold memberships in multiple nurseries and switch using a newly issued
+nursery-scoped token. Manager/staff memberships do not gain access to other
+nurseries. Super Admin APIs are separate and explicitly authorized.
 
 ## 2. Key Modules
 
 | Module | File | Responsibility |
 | --- | --- | --- |
 | MySQL access | `server/db.ts` | `mysql2/promise` pool, `utf8mb4`, tenant request context, transactions, nursery workspace defaults, and local-file data directory. |
-| Schema | `schema.sql` | Defines nurseries and nursery IDs on tenant data tables, plus ERP, migration, backup, and update-history tables. |
-| Schema migrations | `server/migrations.ts` | Backfills legacy data into one nursery, adds tenant indexes/foreign keys and per-tenant business key constraints, and records migration history. |
+| Schema | `schema.sql` | Defines nurseries, per-user nursery memberships, and nursery IDs on tenant data tables, plus ERP, migration, backup, and update-history tables. |
+| Schema migrations | `server/migrations.ts` | Backfills legacy data into one nursery, creates initial membership rows, adds tenant indexes/foreign keys and per-tenant business key constraints, and records migration history. |
 | Database schema guide | `docs/DATABASE_SCHEMA.md` | Documents runtime table groups, tenant relationships, HR/payroll constraints, and safe migration policy. |
 | Super Admin API | `server/routes/superAdmin.ts` | Nursery/user onboarding, status/credential management, and cross-nursery farmer/purchase analytics. |
 | Verified backups | `server/backup.ts` | Consistent MySQL table snapshots as JSON, SHA-256 checks, required-table checks, safe restore, and backup retention. |
@@ -75,7 +77,8 @@ authorized.
    customer's `backups/` directory and validate the backup document before restore.
 7. **Role-based access control:** Public registration is disabled. `super_admin`
    exclusively provisions nursery and user accounts and accesses aggregate data;
-   `nursery_admin` and `nursery_user` requests are restricted to their active tenant.
+   owner/manager/staff membership is verified for each request and scoped to the
+   active tenant.
 
 ## 4. HR, Attendance, and Payroll
 

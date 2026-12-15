@@ -35,6 +35,18 @@ CREATE TABLE IF NOT EXISTS users (
       UNIQUE KEY uq_users_nursery_id_id (nursery_id, id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE IF NOT EXISTS nursery_memberships (
+  user_id INT NOT NULL,
+  nursery_id INT NOT NULL,
+  role VARCHAR(16) NOT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (user_id, nursery_id),
+  KEY idx_nursery_memberships_nursery_role (nursery_id, role),
+  CONSTRAINT fk_nursery_memberships_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+  CONSTRAINT fk_nursery_memberships_nursery FOREIGN KEY (nursery_id) REFERENCES nurseries(id) ON DELETE CASCADE,
+  CONSTRAINT chk_nursery_memberships_role CHECK (role IN ('owner', 'manager', 'staff'))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
     CREATE TABLE IF NOT EXISTS nursery_settings (
       id INT PRIMARY KEY,
       nursery_id INT NOT NULL,
@@ -1345,4 +1357,31 @@ CREATE TABLE IF NOT EXISTS publisher_software_versions (
   download_url VARCHAR(2048) NOT NULL DEFAULT '',
   package_sha256 VARCHAR(128) NOT NULL DEFAULT '',
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS offline_mutation_receipts (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  nursery_id INT NOT NULL,
+  user_id INT NOT NULL,
+  mutation_id VARCHAR(128) NOT NULL,
+  request_hash CHAR(64) NOT NULL,
+  response_status SMALLINT UNSIGNED NULL,
+  response_body LONGTEXT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_offline_mutation_receipt (nursery_id, user_id, mutation_id),
+  KEY idx_offline_mutation_receipts_created (created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS offline_resource_revisions (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  nursery_id INT NOT NULL,
+  resource_hash CHAR(64) NOT NULL,
+  resource_key VARCHAR(512) NOT NULL,
+  edited_at BIGINT UNSIGNED NOT NULL DEFAULT 0,
+  device_id VARCHAR(64) NOT NULL DEFAULT '',
+  mutation_id VARCHAR(128) NOT NULL DEFAULT '',
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_offline_resource_revision (nursery_id, resource_hash)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
 import { getDb, logAudit, runWithNurseryContext } from './db.ts';
+import { getSessionRoleForMembership } from './nurseryMemberships.ts';
 import { hasValidPasswordLength } from './passwordPolicy.ts';
 
 function getSessionSecret(): string {
@@ -130,11 +131,13 @@ export async function requireAuth(req: AuthenticatedRequest, res: Response, next
   if (payload.id > 0) {
     const dbUser = await getDb()
       .prepare(
-        `SELECT u.id, u.username, u.name, u.role, u.is_active, u.nursery_id, n.status AS nursery_status
-         FROM users u LEFT JOIN nurseries n ON n.id = u.nursery_id
-         WHERE u.id = ? AND u.nursery_id <=> ?`
+        `SELECT u.id, u.username, u.name, u.role, u.is_active, u.nursery_id,
+                n.status AS nursery_status, m.role AS membership_role
+         FROM users u LEFT JOIN nurseries n ON n.id = ?
+         LEFT JOIN nursery_memberships m ON m.user_id = u.id AND m.nursery_id = ?
+         WHERE u.id = ?`
       )
-      .get(payload.id, payload.nurseryId ?? null) as
+      .get(payload.nurseryId, payload.nurseryId, payload.id) as
       | {
           id: number;
           username: string;
@@ -143,25 +146,35 @@ export async function requireAuth(req: AuthenticatedRequest, res: Response, next
           is_active: number;
           nursery_id: number | null;
           nursery_status: string | null;
+          membership_role: string | null;
         }
       | undefined;
     if (!dbUser || dbUser.is_active !== 1) {
       res.status(401).json({ error: 'User account inactive' });
       return;
     }
-    if (
-      (dbUser.role === 'super_admin' && dbUser.nursery_id !== null) ||
-      (dbUser.role !== 'super_admin' && (!dbUser.nursery_id || dbUser.nursery_status !== 'active'))
-    ) {
+    if (dbUser.role === 'super_admin' && (dbUser.nursery_id !== null || payload.nurseryId !== null)) {
+      res.status(403).json({ error: 'Super Admin sessions cannot be scoped to a nursery.' });
+      return;
+    }
+    const membershipRole = getSessionRoleForMembership(dbUser.membership_role);
+    if (dbUser.role !== 'super_admin' && (
+      !payload.nurseryId ||
+      !membershipRole ||
+      dbUser.nursery_status !== 'active'
+    )) {
       res.status(403).json({ error: 'Nursery access is inactive or not assigned.' });
       return;
     }
+    const role = dbUser.role === 'super_admin'
+      ? 'super_admin'
+      : membershipRole!;
     req.user = {
       id: dbUser.id,
       username: dbUser.username,
       name: dbUser.name,
-      role: dbUser.role,
-      nurseryId: dbUser.nursery_id,
+      role,
+      nurseryId: dbUser.role === 'super_admin' ? null : payload.nurseryId,
       exp: payload.exp,
     };
   } else {
@@ -178,11 +191,25 @@ export async function requireTenantAuth(
 ): Promise<void> {
   await requireAuth(req, res, () => {
     const user = req.user;
-    if (!user || !['nursery_admin', 'nursery_user'].includes(user.role) || !user.nurseryId) {
+    if (!user || !['nursery_admin', 'nursery_manager', 'nursery_staff'].includes(user.role) || !user.nurseryId) {
       res.status(403).json({ error: 'Nursery account access required.' });
       return;
     }
     runWithNurseryContext(user.nurseryId, next);
+  });
+}
+
+export async function requireNurseryManager(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  await requireTenantAuth(req, res, () => {
+    if (!['nursery_admin', 'nursery_manager'].includes(req.user?.role ?? '')) {
+      res.status(403).json({ error: 'Nursery manager access required.' });
+      return;
+    }
+    next();
   });
 }
 
@@ -302,15 +329,37 @@ export function registerAuthRoutes(app: import('express').Express): void {
       | undefined;
 
     if (user) {
-      const activeNursery = user.role === 'super_admin' || user.nursery_status === 'active';
-      if (user.is_active !== 1 || !activeNursery || !verifyPassword(cleanPassword, user.password_hash)) {
+      if (user.is_active !== 1 || !verifyPassword(cleanPassword, user.password_hash)) {
         res.status(401).json({ error: 'Invalid username/email or password.' });
         return;
       }
 
+      const nurseries = user.role === 'super_admin'
+        ? []
+        : await db.prepare(
+          `SELECT n.id, n.nursery_name, m.role
+           FROM nursery_memberships m
+           JOIN nurseries n ON n.id = m.nursery_id
+           WHERE m.user_id = ? AND n.status = 'active'
+           ORDER BY (n.id = ?) DESC, n.id ASC`
+        ).all<{ id: number; nursery_name: string; role: string }>(user.id, user.nursery_id);
+      if (user.role !== 'super_admin' && nurseries.length === 0) {
+        res.status(401).json({ error: 'Invalid username/email or password.' });
+        return;
+      }
+      const activeNursery = nurseries[0];
+      const activeRole = user.role === 'super_admin'
+        ? 'super_admin'
+        : getSessionRoleForMembership(activeNursery?.role);
+      if (!activeRole) {
+        res.status(401).json({ error: 'Invalid username/email or password.' });
+        return;
+      }
+      const activeNurseryId = activeNursery?.id ?? null;
+
       clearRateLimit(ip);
-      if (user.nursery_id) {
-        await runWithNurseryContext(user.nursery_id, () =>
+      if (activeNurseryId) {
+        await runWithNurseryContext(activeNurseryId, () =>
           logAudit(user.id, 'LOGIN', 'user', user.id, `User ${user.username} logged in`)
         );
       } else {
@@ -320,8 +369,8 @@ export function registerAuthRoutes(app: import('express').Express): void {
         id: user.id,
         username: user.username,
         name: user.name,
-        role: user.role,
-        nurseryId: user.nursery_id,
+        role: activeRole,
+        nurseryId: activeNurseryId,
       });
       res.json({
         token,
@@ -330,10 +379,15 @@ export function registerAuthRoutes(app: import('express').Express): void {
           name: user.name,
           username: user.username,
           mobile: user.mobile,
-          role: user.role,
+          role: activeRole,
           language: user.language,
-          nurseryId: user.nursery_id,
-          nurseryName: user.nursery_name,
+          nurseryId: activeNurseryId,
+          nurseryName: activeNursery?.nursery_name ?? null,
+          nurseries: nurseries.map((nursery) => ({
+            id: nursery.id,
+            name: nursery.nursery_name,
+            role: nursery.role,
+          })),
         },
       });
       return;
@@ -342,17 +396,79 @@ export function registerAuthRoutes(app: import('express').Express): void {
     res.status(401).json({ error: 'Invalid username/email or password.' });
   });
 
+  app.post('/api/auth/switch-nursery', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const nurseryId = Number(req.body?.nurseryId);
+    if (!Number.isSafeInteger(nurseryId) || nurseryId <= 0 || !req.user || req.user.role === 'super_admin') {
+      res.status(400).json({ error: 'Select a valid nursery.' });
+      return;
+    }
+    const membership = await getDb()
+      .prepare(
+        `SELECT n.id, n.nursery_name, n.status, m.role
+         FROM nursery_memberships m
+         JOIN nurseries n ON n.id = m.nursery_id
+         WHERE m.user_id = ? AND m.nursery_id = ?`
+      )
+      .get(req.user.id, nurseryId) as
+      | { id: number; nursery_name: string; status: string; role: string }
+      | undefined;
+    if (!membership || membership.status !== 'active') {
+      res.status(403).json({ error: 'You do not have access to that nursery.' });
+      return;
+    }
+    const role = getSessionRoleForMembership(membership.role);
+    if (!role) {
+      res.status(403).json({ error: 'You do not have access to that nursery.' });
+      return;
+    }
+    const token = signToken({
+      id: req.user.id,
+      username: req.user.username,
+      name: req.user.name,
+      role,
+      nurseryId: membership.id,
+    });
+    res.json({
+      token,
+      user: {
+        id: req.user.id,
+        name: req.user.name,
+        username: req.user.username,
+        role,
+        nurseryId: membership.id,
+        nurseryName: membership.nursery_name,
+      },
+    });
+  });
+
   app.get('/api/auth/me', requireAuth, async (req: AuthenticatedRequest, res) => {
     const u = req.user!;
     if (u.id === 0) {
       res.json({ user: { id: 0, name: u.name, username: u.username, mobile: '', role: u.role, language: 'en' } });
       return;
     }
+    if (u.role === 'super_admin') {
+      const row = await getDb()
+        .prepare('SELECT id, name, username, email, mobile, role, language, nursery_id FROM users WHERE id = ?')
+        .get(u.id);
+      res.json({ user: row });
+      return;
+    }
     const row = await getDb()
       .prepare(
-        'SELECT id, name, username, email, mobile, role, language, nursery_id FROM users WHERE id = ? AND nursery_id <=> ?'
+        `SELECT u.id, u.name, u.username, u.email, u.mobile,
+                CASE m.role
+                  WHEN 'owner' THEN 'nursery_admin'
+                  WHEN 'manager' THEN 'nursery_manager'
+                  WHEN 'staff' THEN 'nursery_staff'
+                  ELSE NULL
+                END AS role,
+                u.language, m.nursery_id
+         FROM users u
+         LEFT JOIN nursery_memberships m ON m.user_id = u.id AND m.nursery_id = ?
+         WHERE u.id = ?`
       )
-      .get(u.id, u.nurseryId);
+      .get(u.nurseryId, u.id);
     res.json({ user: row });
   });
 }

@@ -1,7 +1,7 @@
 import type { Express, Response } from 'express';
 import fs from 'node:fs';
 import { getCustomerId, getDataDir, getDb, isDesktopMode, todayISO } from '../db.ts';
-import { hashPassword, requireNurseryAdmin, requireTenantAuth, verifyPassword, type AuthenticatedRequest } from '../auth.ts';
+import { hashPassword, requireNurseryAdmin, requireNurseryManager, requireTenantAuth, verifyPassword, type AuthenticatedRequest } from '../auth.ts';
 import { hasValidPasswordLength } from '../passwordPolicy.ts';
 import {
   createVerifiedBackup,
@@ -507,7 +507,7 @@ export function registerDashboardReportsSettingsRoutes(app: Express): void {
   });
 
   // ---------------- COMPREHENSIVE REPORTS ----------------
-  app.get('/api/reports', requireTenantAuth, async (req: AuthenticatedRequest, res) => {
+  app.get('/api/reports', requireNurseryManager, async (req: AuthenticatedRequest, res) => {
     const nurseryId = getNurseryId(req);
     const db = getDb();
     const from = toStr(req.query.from) || todayISO().slice(0, 8) + '01';
@@ -800,7 +800,7 @@ export function registerDashboardReportsSettingsRoutes(app: Express): void {
     res.json({ settings: await getDb().prepare('SELECT * FROM nursery_settings WHERE nursery_id = ? ORDER BY id ASC LIMIT 1').get(nurseryId) });
   });
 
-  app.get('/api/users', requireTenantAuth, async (req: AuthenticatedRequest, res) => {
+  app.get('/api/users', requireNurseryManager, async (req: AuthenticatedRequest, res) => {
     const users = await getDb()
       .prepare('SELECT id, name, username, mobile, role, language, is_active, created_at FROM users WHERE nursery_id = ? ORDER BY id ASC')
       .all(getNurseryId(req));
@@ -833,7 +833,7 @@ export function registerDashboardReportsSettingsRoutes(app: Express): void {
     res.json({ ok: true });
   });
 
-  app.get('/api/audit-logs', requireTenantAuth, async (req: AuthenticatedRequest, res) => {
+  app.get('/api/audit-logs', requireNurseryManager, async (req: AuthenticatedRequest, res) => {
     const logs = await getDb()
       .prepare(
         `SELECT al.*, u.name AS user_name FROM audit_logs al LEFT JOIN users u ON u.id = al.user_id AND u.nursery_id = al.nursery_id WHERE al.nursery_id = ? ORDER BY al.id DESC LIMIT 150`

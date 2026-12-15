@@ -17,11 +17,11 @@ for `DATETIME` timestamps.
 
 ## Entity groups
 
-The runtime schema contains 66 tables:
+The runtime schema contains 67 tables:
 
 | Area | Tables |
 | --- | --- |
-| Tenant and access | `nurseries`, `users`, `nursery_settings` |
+| Tenant and access | `nurseries`, `users`, `nursery_memberships`, `nursery_settings` |
 | Catalog and inventory | `categories`, `products`, `suppliers`, `inventory_batches`, `stock_transactions`, `stock_adjustments` |
 | Purchasing and seed packets | `purchases`, `purchase_items`, `purchase_payments`, `purchase_returns`, `seed_packet_configurations`, `seed_packet_lots`, `seed_packet_transactions` |
 | Production and materials | `production_batches`, `production_inputs`, `batch_activities`, `units`, `unit_conversions`, `tray_capacity_mappings` |
@@ -34,14 +34,18 @@ The runtime schema contains 66 tables:
 | Publisher licensing | `publisher_customers`, `publisher_licenses`, `publisher_software_versions` |
 
 `nurseries` is the tenant root. Tenant-owned operational records carry a
-`nursery_id`; request authorization derives this value from the active user
-session rather than accepting a client-provided tenant identifier. Publisher
-tables are for the separate publisher/license-management tool.
+`nursery_id`; request authorization verifies the active user's membership and
+derives the tenant from the signed session rather than accepting a
+client-provided tenant identifier. Publisher tables are for the separate
+publisher/license-management tool.
 
 ## Key relationships and invariants
 
-- `users.nursery_id` links a nursery account to its tenant. A Super Admin has a
-  `NULL` nursery; nursery staff accounts are tenant-scoped.
+- `users.nursery_id` retains the account's primary/legacy nursery. A Super Admin
+  has a `NULL` nursery. `nursery_memberships` grants an account access to each
+  nursery independently, with an `owner`, `manager`, or `staff` role. The active
+  membership is checked on every tenant request, so an owner can switch only
+  among assigned nurseries while managers and staff remain limited to theirs.
 - Catalog, purchasing, inventory, production, sales, farmers, bookings, tasks,
   and expenses are scoped to a nursery. Their foreign keys connect records to
   their owning catalog, supplier, purchase, batch, farmer, sale, or booking.

@@ -21,7 +21,7 @@
     "publisher:license": "node publisher-tools/license-manager.mjs",
     "preview": "vite preview",
     "clean": "node -e \"for (const path of ['dist', 'server-dist', 'release', 'server.js']) require('node:fs').rmSync(path, { recursive: true, force: true })\"",
-    "test": "tsx --test src/lib/api.test.ts src/lib/unitConversions.test.ts server/config.test.ts server/passwordPolicy.test.ts server/taskDomain.test.ts server/hrDomain.test.ts server/bookingDomain.test.ts server/unitConversion.test.ts server/seedPacketsDomain.test.ts server/salesDomain.test.ts server/productionDomain.test.ts server/paymentDomain.test.ts server/dbConcurrency.test.ts",
+    "test": "tsx --test src/lib/api.test.ts src/lib/offlineStore.test.ts src/lib/offlineSync.test.ts src/lib/unitConversions.test.ts server/config.test.ts server/passwordPolicy.test.ts server/taskDomain.test.ts server/hrDomain.test.ts server/bookingDomain.test.ts server/unitConversion.test.ts server/seedPacketsDomain.test.ts server/salesDomain.test.ts server/productionDomain.test.ts server/paymentDomain.test.ts server/dbConcurrency.test.ts server/nurseryMemberships.test.ts server/offlineSyncDomain.test.ts",
     "lint": "tsc --noEmit",
     "check": "npm run lint && npm test && npm run build"
   },
@@ -53,6 +53,7 @@
     "electron": "^45.7.0",
     "electron-builder": "^26.0.0",
     "esbuild": "^0.28.2",
+    "fake-indexeddb": "^6.2.9",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",

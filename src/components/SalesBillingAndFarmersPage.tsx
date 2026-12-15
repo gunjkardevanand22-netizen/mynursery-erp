@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Plus, Trash2, Printer, CreditCard, Eye, Search, UserCheck, Ban, Phone } from 'lucide-react';
 import { apiFetch, createIdempotencyKey, exportToCsv, formatDate, formatINR, formatNumber, todayISO } from '../lib/api.ts';
 import { getUnitFactor as getUnitConversionFactor, getUnitOptions } from '../lib/unitConversions.ts';
@@ -68,6 +68,76 @@ interface CropDraft {
 interface PaymentAttempt {
   key: string;
   form: { amount: number; payment_date: string; payment_mode: string; reference_no: string; notes: string };
+}
+
+const INVOICE_PDF_COLOR_OVERRIDES: Record<string, [string, string]> = {
+  'bg-slate-50': ['background-color', '#f8fafc'],
+  'bg-slate-100': ['background-color', '#f1f5f9'],
+  'bg-white': ['background-color', '#ffffff'],
+  'border-slate-200': ['border-color', '#e2e8f0'],
+  'border-slate-300': ['border-color', '#cbd5e1'],
+  'divide-slate-200': ['--color-slate-200', '#e2e8f0'],
+  'text-amber-700': ['color', '#b45309'],
+  'text-green-700': ['color', '#15803d'],
+  'text-green-800': ['color', '#166534'],
+  'text-red-700': ['color', '#b91c1c'],
+  'text-slate-500': ['color', '#64748b'],
+  'text-slate-600': ['color', '#475569'],
+  'text-slate-700': ['color', '#334155'],
+  'text-slate-800': ['color', '#1e293b'],
+  'text-slate-900': ['color', '#0f172a'],
+};
+
+const INVOICE_PDF_COLOR_FUNCTION = /\b(?:oklch|oklab|lab|lch|color-mix|color|hwb)\s*\(/i;
+const INVOICE_PDF_COLOR_PROPERTIES = [
+  'color',
+  'background-color',
+  'background-image',
+  'border-top-color',
+  'border-right-color',
+  'border-bottom-color',
+  'border-left-color',
+  'outline-color',
+  'text-decoration-color',
+  'text-shadow',
+  'box-shadow',
+  'fill',
+  'stroke',
+];
+
+function prepareInvoicePdfClone(clonedDocument: Document, exportId: string): void {
+  const invoiceElement = clonedDocument
+    .querySelector('.html2pdf__container')
+    ?.querySelector<HTMLElement>(`[data-invoice-pdf-export-id="${exportId}"]`);
+  const clonedWindow = clonedDocument.defaultView;
+  if (!invoiceElement || !clonedWindow) {
+    throw new Error('Invoice content could not be prepared for PDF rendering.');
+  }
+
+  invoiceElement.style.setProperty('color', '#0f172a', 'important');
+  invoiceElement.style.setProperty('background-color', '#ffffff', 'important');
+  const elements = [invoiceElement, ...invoiceElement.querySelectorAll<HTMLElement>('*')];
+  for (const element of elements) {
+    for (const className of element.classList) {
+      const override = INVOICE_PDF_COLOR_OVERRIDES[className];
+      if (override) element.style.setProperty(override[0], override[1], 'important');
+    }
+  }
+
+  for (const element of elements) {
+    for (const pseudoElement of [null, '::before', '::after'] as const) {
+      const style = clonedWindow.getComputedStyle(element, pseudoElement);
+      if (INVOICE_PDF_COLOR_PROPERTIES.some((property) => INVOICE_PDF_COLOR_FUNCTION.test(style.getPropertyValue(property)))) {
+        throw new Error('Invoice styles contain a color format that PDF rendering does not support.');
+      }
+    }
+  }
+}
+
+function removeInvoicePdfOverlay(exportId: string): void {
+  document.querySelectorAll<HTMLElement>('.html2pdf__overlay').forEach((overlay) => {
+    if (overlay.querySelector(`[data-invoice-pdf-export-id="${exportId}"]`)) overlay.remove();
+  });
 }
 
 export const SalesBillingAndFarmersPage: React.FC<{
@@ -150,6 +220,8 @@ export const SalesBillingAndFarmersPage: React.FC<{
   const [paymentQr, setPaymentQr] = useState('');
   const [paymentQrError, setPaymentQrError] = useState('');
   const [downloadingInvoice, setDownloadingInvoice] = useState(false);
+  const downloadingInvoiceRef = useRef(false);
+  const invoicePdfExportIdRef = useRef(0);
 
   // Payment Collection Modal
   const [collectSale, setCollectSale] = useState<SaleRow | null>(null);
@@ -392,36 +464,66 @@ export const SalesBillingAndFarmersPage: React.FC<{
   };
 
   const downloadInvoicePdf = async () => {
-    if (!invoiceDetail) return;
+    if (!invoiceDetail || downloadingInvoiceRef.current) return;
+    downloadingInvoiceRef.current = true;
     setDownloadingInvoice(true);
+    let invoiceElement: HTMLElement | null = null;
+    let exportId: string | null = null;
+    let objectUrl: string | null = null;
+    let downloadLink: HTMLAnchorElement | null = null;
+    let downloadStarted = false;
     try {
       const { default: html2pdf } = await import('html2pdf.js');
-      const invoiceElement = document.getElementById('invoice-pdf-content');
+      invoiceElement = document.getElementById('invoice-pdf-content');
       if (!invoiceElement) throw new Error('Invoice content is not ready to export.');
+      const currentExportId = `invoice-pdf-${++invoicePdfExportIdRef.current}`;
+      exportId = currentExportId;
+      invoiceElement.dataset.invoicePdfExportId = currentExportId;
       const filename = `${String(invoiceDetail.sale.invoice_number).replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`;
       const blob = await html2pdf()
         .set({
           margin: invoiceFormat === 'THERMAL' ? [4, 4, 4, 4] : [10, 10, 10, 10],
           filename,
           image: { type: 'jpeg', quality: 0.96 },
-          html2canvas: { scale: 2, useCORS: true, backgroundColor: '#ffffff' },
+          html2canvas: {
+            scale: 2,
+            useCORS: true,
+            backgroundColor: '#ffffff',
+            onclone: (clonedDocument: Document) => prepareInvoicePdfClone(clonedDocument, currentExportId),
+          },
           jsPDF: { unit: 'mm', format: invoiceFormat === 'THERMAL' ? [80, 297] : 'a4', orientation: 'portrait' },
         })
         .from(invoiceElement)
         .outputPdf('blob');
-      const objectUrl = URL.createObjectURL(blob);
-      const downloadLink = document.createElement('a');
+      objectUrl = URL.createObjectURL(blob);
+      downloadLink = document.createElement('a');
       downloadLink.href = objectUrl;
       downloadLink.download = filename;
       document.body.appendChild(downloadLink);
       downloadLink.click();
-      downloadLink.remove();
-      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+      downloadStarted = true;
       notify('success', lang === 'mr' ? 'इनव्हॉइस PDF डाउनलोड झाले.' : 'Invoice PDF downloaded.');
     } catch (error) {
       notify('error', error instanceof Error ? error.message : 'Invoice PDF could not be downloaded.');
     } finally {
-      setDownloadingInvoice(false);
+      try {
+        if (exportId) removeInvoicePdfOverlay(exportId);
+        if (invoiceElement?.dataset.invoicePdfExportId === exportId) {
+          delete invoiceElement.dataset.invoicePdfExportId;
+        }
+        downloadLink?.remove();
+        if (objectUrl) {
+          if (downloadStarted) {
+            const urlToRevoke = objectUrl;
+            window.setTimeout(() => URL.revokeObjectURL(urlToRevoke), 60_000);
+          } else {
+            URL.revokeObjectURL(objectUrl);
+          }
+        }
+      } finally {
+        downloadingInvoiceRef.current = false;
+        setDownloadingInvoice(false);
+      }
     }
   };
 

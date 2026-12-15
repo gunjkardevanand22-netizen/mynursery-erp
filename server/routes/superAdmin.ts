@@ -33,19 +33,31 @@ function mutationFailure(
 }
 
 export function registerSuperAdminRoutes(app: Express): void {
+  app.get('/api/super-admin/owners', requireSuperAdmin, async (_req, res) => {
+    const owners = await getDb().prepare(
+      `SELECT DISTINCT u.id, u.name, u.username
+       FROM users u
+       JOIN nursery_memberships m ON m.user_id = u.id AND m.role = 'owner'
+       WHERE u.is_active = 1
+       ORDER BY u.name, u.username`
+    ).all();
+    res.json({ owners });
+  });
+
   app.get('/api/super-admin/nurseries', requireSuperAdmin, async (_req, res) => {
     const rows = await getDb().prepare(
       `SELECT n.id, n.nursery_name, n.owner_name, n.phone, n.email, n.village, n.district, n.state,
+              owner_membership.owner_id AS owner_user_id,
               n.status, n.created_at, u.username AS admin_username, u.email AS admin_email,
               COALESCE(f.farmer_count, 0) AS farmer_count, COALESCE(s.sale_count, 0) AS sale_count
        FROM nurseries n
        LEFT JOIN (
-         SELECT nursery_id, MIN(id) AS admin_id
-         FROM users
-         WHERE role = 'nursery_admin'
+         SELECT nursery_id, MIN(user_id) AS owner_id
+         FROM nursery_memberships
+         WHERE role = 'owner'
          GROUP BY nursery_id
-       ) au ON au.nursery_id = n.id
-       LEFT JOIN users u ON u.id = au.admin_id
+       ) owner_membership ON owner_membership.nursery_id = n.id
+       LEFT JOIN users u ON u.id = owner_membership.owner_id
        LEFT JOIN (SELECT nursery_id, COUNT(*) AS farmer_count FROM farmers GROUP BY nursery_id) f
          ON f.nursery_id = n.id
        LEFT JOIN (SELECT nursery_id, COUNT(*) AS sale_count FROM sales GROUP BY nursery_id) s
@@ -67,30 +79,60 @@ export function registerSuperAdminRoutes(app: Express): void {
     const username = text(body.username).toLowerCase();
     const password = typeof body.password === 'string' ? body.password : '';
     const loginEmail = text(body.loginEmail || email).toLowerCase();
+    const ownerUserId = body.ownerUserId === '' || body.ownerUserId === undefined
+      ? null
+      : Number(body.ownerUserId);
 
-    if (nurseryName.length < 2 || ownerName.length < 2 || !/^[a-z0-9._-]{3,255}$/.test(username) || !hasValidPasswordLength(password)) {
-      res.status(400).json({ error: 'Provide a nursery and owner name, a valid username, and a password of at least 12 characters.' });
+    if (
+      nurseryName.length < 2 ||
+      ownerName.length < 2 ||
+      (ownerUserId !== null && (!Number.isSafeInteger(ownerUserId) || ownerUserId <= 0)) ||
+      (ownerUserId === null && (!/^[a-z0-9._-]{3,255}$/.test(username) || !hasValidPasswordLength(password)))
+    ) {
+      res.status(400).json({ error: 'Provide a nursery and owner name, and valid owner credentials or an existing owner.' });
       return;
     }
 
     try {
       const created = await runInTransaction(async (db) => {
-        const duplicate = await db.prepare('SELECT id FROM users WHERE username = ? LIMIT 1').get(username);
-        if (duplicate) throw new Error('That username is already in use.');
+        let ownerId: number | null = null;
+        if (ownerUserId !== null) {
+          const owner = await db.prepare(
+            `SELECT u.id FROM users u
+             JOIN nursery_memberships m ON m.user_id = u.id AND m.role = 'owner'
+             WHERE u.id = ? AND u.is_active = 1
+             LIMIT 1`
+          ).get<{ id: number }>(ownerUserId);
+          if (!owner) throw new Error('Select an active owner account.');
+          ownerId = owner.id;
+        } else {
+          const duplicate = await db.prepare('SELECT id FROM users WHERE username = ? LIMIT 1').get(username);
+          if (duplicate) throw new Error('That username is already in use.');
+        }
         const nursery = await db.prepare(
           `INSERT INTO nurseries (nursery_name, owner_name, phone, email, village, district, state, status)
            VALUES (?, ?, ?, ?, ?, ?, ?, 'active')`
         ).run(nurseryName, ownerName, phone, email, village, district, state);
         const nurseryId = Number(nursery.lastInsertRowid);
+        if (ownerId === null) {
+          const account = await db.prepare(
+            `INSERT INTO users (nursery_id, name, username, email, mobile, password_hash, role, language, is_active)
+             VALUES (?, ?, ?, ?, ?, ?, 'nursery_admin', 'en', 1)`
+          ).run(nurseryId, ownerName, username, loginEmail || null, phone, hashPassword(password));
+          ownerId = Number(account.lastInsertRowid);
+        }
         await db.prepare(
-          `INSERT INTO users (nursery_id, name, username, email, mobile, password_hash, role, language, is_active)
-           VALUES (?, ?, ?, ?, ?, ?, 'nursery_admin', 'en', 1)`
-        ).run(nurseryId, ownerName, username, loginEmail || null, phone, hashPassword(password));
+          `INSERT INTO nursery_memberships (user_id, nursery_id, role) VALUES (?, ?, 'owner')`
+        ).run(ownerId, nurseryId);
         await seedNurseryWorkspace(nurseryId, nurseryName, ownerName, phone, email);
-        return { nurseryId };
+        return { nurseryId, ownerId };
       });
       await logAudit(req.user!.id, 'CREATE', 'nursery', created.nurseryId, `Created nursery ${nurseryName}`);
-      res.status(201).json({ ...created, username, loginEmail });
+      res.status(201).json({
+        ...created,
+        username: ownerUserId === null ? username : '',
+        loginEmail: ownerUserId === null ? loginEmail : '',
+      });
     } catch (error) {
       mutationFailure(res, error, 'Failed to register nursery.', ['That username is already in use.']);
     }
@@ -114,10 +156,14 @@ export function registerSuperAdminRoutes(app: Express): void {
     const username = text(body.username).toLowerCase();
     const loginEmail = text(body.loginEmail).toLowerCase();
     const password = typeof body.password === 'string' ? body.password : '';
+    const ownerUserId = body.ownerUserId === '' || body.ownerUserId === undefined
+      ? null
+      : Number(body.ownerUserId);
     if (
       nurseryName.length < 2 ||
       ownerName.length < 2 ||
       !['active', 'inactive'].includes(status) ||
+      (ownerUserId !== null && (!Number.isSafeInteger(ownerUserId) || ownerUserId <= 0)) ||
       (username && !/^[a-z0-9._-]{3,255}$/.test(username)) ||
       (password && !hasValidPasswordLength(password))
     ) {
@@ -130,10 +176,25 @@ export function registerSuperAdminRoutes(app: Express): void {
         const nursery = await db.prepare('SELECT id FROM nurseries WHERE id = ? FOR UPDATE').get(nurseryId);
         if (!nursery) return false;
         const admin = await db
-          .prepare(`SELECT id, username FROM users WHERE nursery_id = ? AND role = 'nursery_admin' LIMIT 1 FOR UPDATE`)
+          .prepare(
+            `SELECT u.id, u.username FROM users u
+             JOIN nursery_memberships m ON m.user_id = u.id AND m.role = 'owner'
+             WHERE m.nursery_id = ? LIMIT 1 FOR UPDATE`
+          )
           .get<{ id: number; username: string }>(nurseryId);
         if (!admin) throw new Error('Nursery administrator account is missing.');
-        if (username && username !== admin.username) {
+        let nextOwnerId: number | null = null;
+        if (ownerUserId !== null) {
+          const owner = await db.prepare(
+            `SELECT u.id FROM users u
+             JOIN nursery_memberships m ON m.user_id = u.id AND m.role = 'owner'
+             WHERE u.id = ? AND u.is_active = 1
+             LIMIT 1`
+          ).get<{ id: number }>(ownerUserId);
+          if (!owner) throw new Error('Select an active owner account.');
+          nextOwnerId = owner.id;
+        }
+        if (ownerUserId === null && username && username !== admin.username) {
           const duplicate = await db.prepare('SELECT id FROM users WHERE username = ? AND id <> ? LIMIT 1').get(username, admin.id);
           if (duplicate) throw new Error('That username is already in use.');
         }
@@ -146,22 +207,34 @@ export function registerSuperAdminRoutes(app: Express): void {
              district = ?, state = ?, updated_at = CURRENT_TIMESTAMP WHERE nursery_id = ?`
         ).run(nurseryName, ownerName, phone, email, village, district, state, nurseryId);
 
-        const assignments = ['name = ?', 'mobile = ?'];
-        const values: unknown[] = [ownerName, phone];
-        if (Object.prototype.hasOwnProperty.call(body, 'loginEmail')) {
-          assignments.push('email = ?');
-          values.push(loginEmail || email || null);
+        if (ownerUserId !== null) {
+          await db.prepare(
+            `DELETE FROM nursery_memberships WHERE nursery_id = ? AND role = 'owner'`
+          ).run(nurseryId);
+          await db.prepare(
+            `INSERT INTO nursery_memberships (user_id, nursery_id, role) VALUES (?, ?, 'owner')
+             ON DUPLICATE KEY UPDATE role = 'owner'`
+          ).run(nextOwnerId, nurseryId);
+        } else {
+          const assignments: string[] = [];
+          const values: unknown[] = [];
+          if (Object.prototype.hasOwnProperty.call(body, 'loginEmail')) {
+            assignments.push('email = ?');
+            values.push(loginEmail || email || null);
+          }
+          if (username) {
+            assignments.push('username = ?');
+            values.push(username);
+          }
+          if (password) {
+            assignments.push('password_hash = ?');
+            values.push(hashPassword(password));
+          }
+          if (assignments.length > 0) {
+            values.push(admin.id);
+            await db.prepare(`UPDATE users SET ${assignments.join(', ')} WHERE id = ?`).run(...values);
+          }
         }
-        if (username) {
-          assignments.push('username = ?');
-          values.push(username);
-        }
-        if (password) {
-          assignments.push('password_hash = ?');
-          values.push(hashPassword(password));
-        }
-        values.push(admin.id, nurseryId);
-        await db.prepare(`UPDATE users SET ${assignments.join(', ')} WHERE id = ? AND nursery_id = ?`).run(...values);
         return true;
       });
       if (!updated) {
@@ -174,6 +247,7 @@ export function registerSuperAdminRoutes(app: Express): void {
       mutationFailure(res, error, 'Failed to update nursery.', [
         'That username is already in use.',
         'Nursery administrator account is missing.',
+        'Select an active owner account.',
       ]);
     }
   });
@@ -186,8 +260,10 @@ export function registerSuperAdminRoutes(app: Express): void {
     }
     const users = await getDb()
       .prepare(
-        `SELECT id, name, username, email, mobile, role, is_active, created_at
-         FROM users WHERE nursery_id = ? ORDER BY role, name`
+        `SELECT u.id, u.name, u.username, u.email, u.mobile, m.role, u.is_active, u.created_at
+         FROM users u
+         JOIN nursery_memberships m ON m.user_id = u.id
+         WHERE m.nursery_id = ? ORDER BY m.role, u.name`
       )
       .all(nurseryId);
     res.json({ users });
@@ -204,8 +280,13 @@ export function registerSuperAdminRoutes(app: Express): void {
     const email = text(req.body?.email).toLowerCase();
     const mobile = text(req.body?.mobile);
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const membershipRole = req.body?.role === undefined ? 'staff' : req.body.role;
     if (name.length < 2 || !/^[a-z0-9._-]{3,255}$/.test(username) || !hasValidPasswordLength(password)) {
       res.status(400).json({ error: 'Provide a name, valid username, and password of at least 12 characters.' });
+      return;
+    }
+    if (!['manager', 'staff'].includes(membershipRole)) {
+      res.status(400).json({ error: 'Choose a valid nursery role.' });
       return;
     }
     try {
@@ -218,10 +299,14 @@ export function registerSuperAdminRoutes(app: Express): void {
           `INSERT INTO users (nursery_id, name, username, email, mobile, password_hash, role, language, is_active)
            VALUES (?, ?, ?, ?, ?, ?, 'nursery_user', 'en', 1)`
         ).run(nurseryId, name, username, email || null, mobile, hashPassword(password));
-        return Number(created.lastInsertRowid);
+        const userId = Number(created.lastInsertRowid);
+        await db.prepare(
+          `INSERT INTO nursery_memberships (user_id, nursery_id, role) VALUES (?, ?, ?)`
+        ).run(userId, nurseryId, membershipRole);
+        return userId;
       });
-      await logAudit(req.user!.id, 'CREATE', 'user', result, `Created nursery user ${username}`, { nurseryId });
-      res.status(201).json({ id: result, name, username, email, mobile, role: 'nursery_user' });
+      await logAudit(req.user!.id, 'CREATE', 'user', result, `Created nursery user ${username}`, { nurseryId, role: membershipRole });
+      res.status(201).json({ id: result, name, username, email, mobile, role: membershipRole });
     } catch (error) {
       mutationFailure(res, error, 'Failed to create nursery user.', [
         'That username is already in use.',

@@ -6,9 +6,12 @@
 **Languages:** English & Marathi (मराठी)
 
 The SaaS deployment uses one shared MySQL database with a separate `nursery_id`
-scope for every nursery. Nursery accounts cannot select another tenant. The Super
-Admin can provision nurseries and users and view centralized farmer and sales
-analytics. License activation remains available for supported desktop deployments.
+scope for every nursery. Each account is authorized through an explicit
+nursery membership. Owners can be assigned to multiple nurseries and switch
+the current nursery; managers and staff can access only assigned nurseries.
+The Super Admin can provision nurseries, assign owners, create staff/manager
+accounts, and view centralized farmer and sales analytics. License activation
+remains available for supported desktop deployments.
 
 ## 1. Prepare MySQL
 
@@ -57,8 +60,10 @@ on the public login page. Additional `nursery_user` accounts must also be create
 centrally by the Super Admin.
 
 Each nursery receives an independent workspace in the shared database. The backend
-attaches the nursery ID from the authenticated account and scopes business queries
-to that tenant. Deactivating a nursery blocks all of its users from signing in.
+validates the active nursery membership and scopes business queries to that tenant.
+Owners can select an existing owner account when registering another nursery.
+Deactivating a nursery blocks access to that nursery without granting access to
+other tenants.
 
 ## 3. Publisher Setup
 

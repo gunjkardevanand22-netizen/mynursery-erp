@@ -13,12 +13,19 @@ interface Nursery {
   village: string;
   district: string;
   state: string;
+  owner_user_id: number | null;
   status: 'active' | 'inactive';
   created_at: string;
   admin_username: string | null;
   admin_email: string | null;
   farmer_count: number;
   sale_count: number;
+}
+
+interface OwnerAccount {
+  id: number;
+  name: string;
+  username: string;
 }
 
 interface FarmerPurchaseRow {
@@ -46,6 +53,7 @@ interface NurseryForm {
   loginEmail: string;
   password: string;
   status: 'active' | 'inactive';
+  ownerUserId: string;
 }
 
 const emptyForm: NurseryForm = {
@@ -60,6 +68,7 @@ const emptyForm: NurseryForm = {
   loginEmail: '',
   password: '',
   status: 'active',
+  ownerUserId: '',
 };
 
 interface SuperAdminDashboardProps {
@@ -71,12 +80,21 @@ interface SuperAdminDashboardProps {
 
 export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ user, lang, onChangeLang, onSignOut }) => {
   const [nurseries, setNurseries] = useState<Nursery[]>([]);
+  const [owners, setOwners] = useState<OwnerAccount[]>([]);
   const [rows, setRows] = useState<FarmerPurchaseRow[]>([]);
   const [districts, setDistricts] = useState<string[]>([]);
   const [villages, setVillages] = useState<string[]>([]);
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [form, setForm] = useState<NurseryForm>(emptyForm);
-  const [staffForm, setStaffForm] = useState({ nurseryId: '', name: '', username: '', email: '', mobile: '', password: '' });
+  const [staffForm, setStaffForm] = useState({
+    nurseryId: '',
+    name: '',
+    username: '',
+    email: '',
+    mobile: '',
+    password: '',
+    role: 'staff' as 'staff' | 'manager',
+  });
   const [filters, setFilters] = useState({ nurseryId: 'all', district: '', village: '', from: '', to: '', search: '' });
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -90,13 +108,15 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ user, 
   } | null>(null);
 
   const loadNurseries = useCallback(async () => {
-    const [nurseryResponse, filterResponse] = await Promise.all([
+    const [nurseryResponse, filterResponse, ownerResponse] = await Promise.all([
       apiFetch<{ nurseries: Nursery[] }>('/api/super-admin/nurseries'),
       apiFetch<{ districts: Array<{ value: string }>; villages: Array<{ value: string }> }>(
         '/api/super-admin/analytics/filters'
       ),
+      apiFetch<{ owners: OwnerAccount[] }>('/api/super-admin/owners'),
     ]);
     setNurseries(nurseryResponse.nurseries);
+    setOwners(ownerResponse.owners);
     setDistricts(filterResponse.districts.map((row) => row.value));
     setVillages(filterResponse.villages.map((row) => row.value));
   }, []);
@@ -147,6 +167,7 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ user, 
       loginEmail: nursery.admin_email || nursery.email,
       password: '',
       status: nursery.status,
+      ownerUserId: '',
     });
     setMessage('');
     setError('');
@@ -174,12 +195,16 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ user, 
           method: 'POST',
           body: JSON.stringify(form),
         });
-        setIssuedCredentials({
-          username: created.username,
-          email: created.loginEmail,
-          password: form.password,
-        });
-        setMessage('Nursery registered. Share these credentials securely with its administrator.');
+        if (created.username) {
+          setIssuedCredentials({
+            username: created.username,
+            email: created.loginEmail,
+            password: form.password,
+          });
+          setMessage('Nursery registered. Share these credentials securely with its administrator.');
+        } else {
+          setMessage('Nursery registered and assigned to the selected owner account.');
+        }
       }
       resetForm();
       await refresh();
@@ -387,15 +412,44 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ user, 
                 ['username', 'Login User ID'],
                 ['loginEmail', 'Login Email'],
               ] as Array<[keyof NurseryForm, string]>).map(([field, label]) => (
+                form.ownerUserId && ['username', 'loginEmail'].includes(field) ? null :
                 <label key={field} className={labelClass}>
                   {label}
-                  <input className={inputClass} required={['nurseryName', 'ownerName', 'username'].includes(field)} value={form[field]} onChange={(event) => setField(field, event.target.value)} />
+                  <input
+                    className={inputClass}
+                    required={['nurseryName', 'ownerName'].includes(field) || (field === 'username' && !form.ownerUserId)}
+                    value={form[field]}
+                    onChange={(event) => setField(field, event.target.value)}
+                  />
                 </label>
               ))}
               <label className={labelClass}>
-                {selectedId ? 'New Password (optional)' : 'Initial Password'}
-                <input className={inputClass} type="password" autoComplete="new-password" required={!selectedId} minLength={12} value={form.password} onChange={(event) => setField('password', event.target.value)} />
+                {selectedId ? 'Reassign Owner (optional)' : 'Assign Existing Owner'}
+                <select className={inputClass} value={form.ownerUserId} onChange={(event) => {
+                  const ownerUserId = event.target.value;
+                  setField('ownerUserId', ownerUserId);
+                  const selectedOwner = owners.find((owner) => String(owner.id) === ownerUserId);
+                  if (selectedOwner) {
+                    setField('ownerName', selectedOwner.name);
+                  } else if (selectedId) {
+                    const nursery = nurseries.find((row) => row.id === selectedId);
+                    if (nursery) setField('ownerName', nursery.owner_name);
+                  }
+                }}>
+                  <option value="">
+                    {selectedId ? 'Keep current owner (credentials below)' : 'Create a new owner login below'}
+                  </option>
+                  {owners.map((owner) => (
+                    <option key={owner.id} value={owner.id}>{owner.name} ({owner.username})</option>
+                  ))}
+                </select>
               </label>
+              {!form.ownerUserId && (
+                <label className={labelClass}>
+                  {selectedId ? 'New Password (optional)' : 'Initial Password'}
+                  <input className={inputClass} type="password" autoComplete="new-password" required={!selectedId} minLength={12} value={form.password} onChange={(event) => setField('password', event.target.value)} />
+                </label>
+              )}
               {selectedId && (
                 <label className={labelClass}>
                   Access Status
@@ -449,6 +503,19 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ user, 
                 />
               </label>
             ))}
+            <label className={labelClass}>Role
+              <select
+                className={inputClass}
+                value={staffForm.role}
+                onChange={(event) => setStaffForm((current) => ({
+                  ...current,
+                  role: event.target.value === 'manager' ? 'manager' : 'staff',
+                }))}
+              >
+                <option value="manager">Manager</option>
+                <option value="staff">Staff</option>
+              </select>
+            </label>
           </div>
           <button type="submit" className="mt-4 rounded-lg bg-green-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-green-800">Create Nursery User</button>
         </form>

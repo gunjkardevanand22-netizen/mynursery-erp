@@ -2,6 +2,61 @@ import React, { useState } from 'react';
 import { Download, WifiOff, X, CheckCircle2, AlertCircle } from 'lucide-react';
 import { useOnlineStatus, usePWAInstall } from '../hooks/usePWAInstall.ts';
 import { tr, type Lang } from '../i18n/translations.ts';
+import { getOfflineSyncSummary, type OfflineSyncSummary } from '../lib/offlineStore.ts';
+
+export const SyncStatusIndicator: React.FC<{ userId: number; lang: Lang }> = ({ userId, lang }) => {
+  const [summary, setSummary] = useState<OfflineSyncSummary>({
+    pending: 0,
+    syncing: 0,
+    synced: 0,
+    failed: 0,
+  });
+
+  React.useEffect(() => {
+    let active = true;
+    const refresh = () => {
+      void getOfflineSyncSummary(userId).then((next) => {
+        if (active) setSummary(next);
+      }).catch((error: unknown) => {
+        console.warn('[offline] Could not read sync status:', error);
+      });
+    };
+    refresh();
+    window.addEventListener('my-nursery-outbox-changed', refresh);
+    const interval = window.setInterval(refresh, 5000);
+    return () => {
+      active = false;
+      window.removeEventListener('my-nursery-outbox-changed', refresh);
+      window.clearInterval(interval);
+    };
+  }, [userId]);
+
+  const total = summary.pending + summary.syncing + summary.synced + summary.failed;
+  if (!total) return null;
+  const label = summary.syncing
+    ? (lang === 'mr' ? 'सिंक सुरू' : 'Syncing')
+    : summary.failed
+      ? (lang === 'mr' ? 'सिंक अयशस्वी' : 'Failed')
+      : summary.pending
+        ? (lang === 'mr' ? 'प्रलंबित' : 'Pending')
+        : (lang === 'mr' ? 'सिंक पूर्ण' : 'Synced');
+
+  return (
+    <span
+      className={`inline-flex max-w-[74px] sm:max-w-none items-center truncate rounded-lg border px-1.5 sm:px-2 py-1.5 text-[9px] sm:text-[10px] font-medium ${
+        summary.failed
+          ? 'border-red-200 bg-red-50 text-red-700'
+          : summary.pending || summary.syncing
+            ? 'border-amber-200 bg-amber-50 text-amber-800'
+            : 'border-green-200 bg-green-50 text-green-800'
+      }`}
+      title={`Pending ${summary.pending} · Syncing ${summary.syncing} · Synced ${summary.synced} · Failed ${summary.failed}`}
+      aria-live="polite"
+    >
+      {label} {summary.syncing || summary.pending || summary.failed || summary.synced}
+    </span>
+  );
+};
 
 export const PWAInstallButton: React.FC<{ lang: Lang; compact?: boolean }> = ({ lang, compact }) => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();

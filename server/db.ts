@@ -107,6 +107,7 @@ const pool: Pool = mysql.createPool({
 });
 const activeTransaction = new AsyncLocalStorage<PoolConnection>();
 const activeNursery = new AsyncLocalStorage<number>();
+let savepointSequence = 0;
 
 export interface DatabaseResult {
   lastInsertRowid: number;
@@ -175,6 +176,25 @@ export async function closeDb(): Promise<void> {
 export async function runInTransaction<T>(
   fn: (db: DatabaseConnection) => Promise<T> | T
 ): Promise<T> {
+  const activeConnection = activeTransaction.getStore();
+  if (activeConnection) {
+    const savepoint = `nested_${++savepointSequence}`;
+    await activeConnection.query(`SAVEPOINT ${savepoint}`);
+    try {
+      const result = await activeTransaction.run(activeConnection, () => fn(new MysqlDatabase(activeConnection)));
+      await activeConnection.query(`RELEASE SAVEPOINT ${savepoint}`);
+      return result;
+    } catch (error) {
+      try {
+        await activeConnection.query(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+        await activeConnection.query(`RELEASE SAVEPOINT ${savepoint}`);
+      } catch (rollbackError) {
+        console.error('[db] Nested transaction rollback failed:', rollbackError);
+      }
+      throw error;
+    }
+  }
+
   const connection = await pool.getConnection();
   try {
     await connection.beginTransaction();

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Globe, Lock, Sprout, User, Eye, EyeOff } from 'lucide-react';
 import { apiFetch, setAuthToken } from '../lib/api.ts';
+import { saveOfflineSession } from '../lib/offlineStore.ts';
 import type { Lang } from '../i18n/translations.ts';
 import { PWAInstallButton } from './PWAComponents.tsx';
 
@@ -14,6 +15,7 @@ export interface AuthUser {
   language: Lang;
   nurseryId?: number | null;
   nurseryName?: string | null;
+  nurseries?: Array<{ id: number; name: string; role: string }>;
 }
 
 interface LoginScreenProps {
@@ -45,6 +47,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ lang, onChangeLang, on
       });
       if (!response.token || !response.user) throw new Error('Server did not return a valid session.');
       setAuthToken(response.token);
+      void saveOfflineSession(response.token, response.user).catch((storageError: unknown) => {
+        console.warn('[offline] Could not save this device session:', storageError);
+      });
       onAuthenticated(response.user);
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : 'Sign in failed.');

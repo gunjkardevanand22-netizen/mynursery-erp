@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, CreditCard, Pencil } from 'lucide-react';
-import { apiFetch, createIdempotencyKey, exportToCsv, formatDate, formatINR, todayISO } from '../lib/api.ts';
+import { ApiError, apiFetch, createIdempotencyKey, exportToCsv, formatDate, formatINR, todayISO } from '../lib/api.ts';
 import { tr, type Lang } from '../i18n/translations.ts';
 
 interface Worker {
@@ -182,6 +182,16 @@ export const LabourAndExpensesPage: React.FC<{
       setWorkerForm({ name: '', mobile: '', address: '', work_type: 'General Nursery Work', daily_wage: 400, hourly_rate: 50, joining_date: todayISO(), status: 'ACTIVE' });
       loadAll();
     } catch (err) {
+      if (editingWorkerId && err instanceof ApiError && err.queuedMutationId) {
+        setWorkers((current) => current.map((worker) => worker.id === editingWorkerId
+          ? { ...worker, ...workerForm }
+          : worker));
+        setShowWorkerModal(false);
+        setEditingWorkerId(null);
+        setWorkerForm({ name: '', mobile: '', address: '', work_type: 'General Nursery Work', daily_wage: 400, hourly_rate: 50, joining_date: todayISO(), status: 'ACTIVE' });
+        notify('success', err.message);
+        return;
+      }
       notify('error', err instanceof Error ? err.message : 'Failed');
     }
   };

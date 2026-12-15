@@ -71,9 +71,15 @@ HTTP 200 only after the database, schema, routes, and initial backup check have
 completed. Do not expose the Node port directly to the internet. Terminate TLS
 at the trusted proxy and forward the original host and protocol.
 
-The frontend and API are served from the same origin. Bearer session tokens are
-kept in browser memory and are not persisted to local or session storage.
-`CORS_ORIGINS` is an allowlist, not a substitute for HTTPS or proxy isolation.
+The frontend and API are served from the same origin. The active bearer token is
+kept in memory, and offline session restoration persists a scoped session in
+IndexedDB for up to seven days. Cached business responses and queued mutations
+also live in IndexedDB and are not encrypted by the application. Protect browser
+profiles and devices accordingly; signing out removes the saved session, but
+does not erase cached responses or the mutation outbox. Queued work synchronizes
+when the application is open and connected; background synchronization while
+the browser process is closed is not guaranteed. `CORS_ORIGINS` is an allowlist,
+not a substitute for HTTPS or proxy isolation.
 
 ## Backups and restore
 
@@ -107,3 +113,7 @@ kept in browser memory and are not persisted to local or session storage.
 No hosting provider, production database, or credentials are provisioned by
 this repository. Production sign-off requires successful staging integration,
 tenant-isolation, backup-restore, and HTTPS checks in the target environment.
+
+For the staging test matrix, go/no-go gates, production verification checklist,
+and detailed application/database rollback procedures, see
+[STAGING_RELEASE_VALIDATION.md](./STAGING_RELEASE_VALIDATION.md).
