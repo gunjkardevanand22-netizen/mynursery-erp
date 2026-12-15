@@ -45,6 +45,16 @@ provides `PORT`; do not set it to `3000`, `4000`, or another fixed value.
 Super Admin bootstrap values are needed only if no Super Admin exists already;
 do not reset established login credentials for a redeploy.
 
+The server passes the discrete DB settings directly to `mysql2/promise`:
+`DB_HOST` must be a hostname (without a URL scheme), and `DB_PASSWORD` is used
+as supplied. Do not percent-encode special characters in `DB_PASSWORD`; URL
+encoding applies only when credentials are embedded in a URL, which this
+application does not parse. If both aliases are set, `DB_NAME` takes precedence
+over `DB_DATABASE`, and `DB_USER` takes precedence over `DB_USERNAME`. Startup
+logs the effective host, port, database, username, SSL state, and variable
+sources without logging the password. It also warns if `DATABASE_URL` is set
+but ignored or if the configured user is `root`.
+
 In TiDB Cloud, verify the existing cluster is Active and the `my_nursery`
 database exists. If TiDB has a network allowlist, allow the outbound IP ranges
 shown for this Render service under **Connect → Outbound**. The local browser's

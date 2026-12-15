@@ -58,8 +58,14 @@ export function isDesktopMode(): boolean {
   return process.env.NURSERY_DESKTOP_MODE === 'true';
 }
 
-const databaseName = (process.env.DB_NAME || process.env.DB_DATABASE)?.trim();
-const databaseUser = (process.env.DB_USER || process.env.DB_USERNAME)?.trim();
+const databaseNameSetting = process.env.DB_NAME?.trim();
+const databaseNameAliasSetting = process.env.DB_DATABASE?.trim();
+const databaseName = databaseNameSetting || databaseNameAliasSetting;
+const databaseNameVariable = databaseNameSetting ? 'DB_NAME' : 'DB_DATABASE';
+const databaseUserSetting = process.env.DB_USER?.trim();
+const databaseUserAliasSetting = process.env.DB_USERNAME?.trim();
+const databaseUser = databaseUserSetting || databaseUserAliasSetting;
+const databaseUserVariable = databaseUserSetting ? 'DB_USER' : 'DB_USERNAME';
 const databasePassword = process.env.DB_PASSWORD ?? '';
 const databaseHost = process.env.DB_HOST?.trim();
 const databasePort = Number(process.env.DB_PORT || 3306);
@@ -67,9 +73,35 @@ const databaseConnectionLimit = Number(process.env.DB_CONNECTION_LIMIT || 10);
 const databaseSslSetting = process.env.DB_SSL?.trim().toLowerCase();
 const databaseSslCa = process.env.DB_SSL_CA?.replace(/\\n/g, '\n').trim();
 const isProduction = process.env.NODE_ENV === 'production';
+const databaseSslEnabled = isProduction || databaseSslSetting === 'true';
+const databaseConnectionDetails = {
+  host: databaseHost,
+  port: databasePort,
+  database: databaseName,
+  username: databaseUser,
+  databaseVariable: databaseNameVariable,
+  usernameVariable: databaseUserVariable,
+  ssl: databaseSslEnabled ? 'enabled' : 'disabled',
+};
+
+if (databaseNameSetting && databaseNameAliasSetting && databaseNameSetting !== databaseNameAliasSetting) {
+  console.warn('[database] DB_NAME and DB_DATABASE differ; DB_NAME takes precedence.');
+}
+if (databaseUserSetting && databaseUserAliasSetting && databaseUserSetting !== databaseUserAliasSetting) {
+  console.warn('[database] DB_USER and DB_USERNAME differ; DB_USER takes precedence.');
+}
+if (process.env.DATABASE_URL?.trim()) {
+  console.warn('[database] DATABASE_URL is set but ignored; this application uses the discrete DB_* settings.');
+}
+if (databaseUser && (databaseUser === 'root' || databaseUser.endsWith('.root'))) {
+  console.warn('[database] The configured database user is root; verify this is intentional.');
+}
 
 if (!databaseHost || !databaseName || !databaseUser) {
   throw new Error('MySQL configuration is incomplete. Set DB_HOST, DB_NAME (or DB_DATABASE), and DB_USER (or DB_USERNAME).');
+}
+if (databaseHost.includes('://')) {
+  throw new Error('DB_HOST must be a hostname only; DATABASE_URL is not used.');
 }
 if (isProduction && !databasePassword) {
   throw new Error('DB_PASSWORD must be configured in production.');
@@ -101,7 +133,7 @@ const pool: Pool = mysql.createPool({
   decimalNumbers: true,
   dateStrings: true,
   multipleStatements: true,
-  ssl: isProduction || databaseSslSetting === 'true'
+  ssl: databaseSslEnabled
     ? { rejectUnauthorized: true, ...(databaseSslCa ? { ca: databaseSslCa } : {}) }
     : undefined,
 });
@@ -169,15 +201,44 @@ export function getDatabaseName(): string {
   return databaseName;
 }
 
+function getDatabaseErrorDetails(error: unknown) {
+  const details: {
+    name?: string;
+    code?: string;
+    errno?: number;
+    sqlState?: string;
+    message: string;
+  } = {
+    message: error instanceof Error ? error.message : String(error),
+  };
+
+  if (error instanceof Error) {
+    details.name = error.name;
+    if ('code' in error && typeof error.code === 'string') details.code = error.code;
+    if ('errno' in error && typeof error.errno === 'number') details.errno = error.errno;
+    if ('sqlState' in error && typeof error.sqlState === 'string') details.sqlState = error.sqlState;
+  }
+
+  return details;
+}
+
 export async function verifyDbConnection(): Promise<void> {
+  console.info('[database] Verifying MySQL-compatible database connection.', databaseConnectionDetails);
   try {
     const [rows] = await pool.query<RowDataPacket[]>('SELECT 1 AS connected');
     if (Number(rows[0]?.connected) !== 1) {
       throw new Error('MySQL connection check failed.');
     }
-    console.info('[database] MySQL-compatible database connection verified.');
+    console.info('[database] MySQL-compatible database connection verified.', databaseConnectionDetails);
   } catch (error) {
-    console.error('[database] MySQL-compatible database connection failed.', error);
+    const errorDetails = getDatabaseErrorDetails(error);
+    console.error('[database] MySQL-compatible database connection failed.', {
+      ...databaseConnectionDetails,
+      ...errorDetails,
+      ...(errorDetails.code === 'ER_ACCESS_DENIED_ERROR'
+        ? { hint: 'Verify the effective database username and password against this TiDB cluster.' }
+        : {}),
+    });
     throw error;
   }
 }
