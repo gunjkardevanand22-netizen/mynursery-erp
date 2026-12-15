@@ -58,8 +58,8 @@ export function isDesktopMode(): boolean {
   return process.env.NURSERY_DESKTOP_MODE === 'true';
 }
 
-const databaseName = process.env.DB_DATABASE?.trim();
-const databaseUser = process.env.DB_USERNAME?.trim();
+const databaseName = (process.env.DB_NAME || process.env.DB_DATABASE)?.trim();
+const databaseUser = (process.env.DB_USER || process.env.DB_USERNAME)?.trim();
 const databasePassword = process.env.DB_PASSWORD ?? '';
 const databaseHost = process.env.DB_HOST?.trim();
 const databasePort = Number(process.env.DB_PORT || 3306);
@@ -69,7 +69,7 @@ const databaseSslCa = process.env.DB_SSL_CA?.replace(/\\n/g, '\n').trim();
 const isProduction = process.env.NODE_ENV === 'production';
 
 if (!databaseHost || !databaseName || !databaseUser) {
-  throw new Error('MySQL configuration is incomplete. Set DB_HOST, DB_DATABASE, and DB_USERNAME.');
+  throw new Error('MySQL configuration is incomplete. Set DB_HOST, DB_NAME (or DB_DATABASE), and DB_USER (or DB_USERNAME).');
 }
 if (isProduction && !databasePassword) {
   throw new Error('DB_PASSWORD must be configured in production.');
@@ -163,9 +163,15 @@ export function getDb(): DatabaseConnection {
 }
 
 export async function verifyDbConnection(): Promise<void> {
-  const [rows] = await pool.query<RowDataPacket[]>('SELECT 1 AS connected');
-  if (Number(rows[0]?.connected) !== 1) {
-    throw new Error('MySQL connection check failed.');
+  try {
+    const [rows] = await pool.query<RowDataPacket[]>('SELECT 1 AS connected');
+    if (Number(rows[0]?.connected) !== 1) {
+      throw new Error('MySQL connection check failed.');
+    }
+    console.info('[database] MySQL-compatible database connection verified.');
+  } catch (error) {
+    console.error('[database] MySQL-compatible database connection failed.', error);
+    throw error;
   }
 }
 
