@@ -162,6 +162,13 @@ export function getDb(): DatabaseConnection {
   return db;
 }
 
+export function getDatabaseName(): string {
+  if (!databaseName) {
+    throw new Error('Database name is not configured.');
+  }
+  return databaseName;
+}
+
 export async function verifyDbConnection(): Promise<void> {
   try {
     const [rows] = await pool.query<RowDataPacket[]>('SELECT 1 AS connected');

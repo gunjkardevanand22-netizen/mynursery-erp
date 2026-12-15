@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: my-nursery-erp
+    name: mynursery-erp
     runtime: node
     plan: free
     buildCommand: npm ci --include=dev && npm run build
@@ -13,9 +13,9 @@ services:
         sync: false
       - key: DB_PORT
         value: "4000"
-      - key: DB_DATABASE
+      - key: DB_NAME
         sync: false
-      - key: DB_USERNAME
+      - key: DB_USER
         sync: false
       - key: DB_PASSWORD
         sync: false

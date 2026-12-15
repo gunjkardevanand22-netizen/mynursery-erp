@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { getDataDir, getDb, logAudit, runInTransaction } from './db.ts';
+import { getDataDir, getDatabaseName, getDb, logAudit, runInTransaction } from './db.ts';
 
 export type BackupType = 'MANUAL' | 'DAILY_AUTO' | 'PRE_MIGRATION' | 'PRE_UPDATE' | 'PRE_RESTORE';
 
@@ -218,7 +218,7 @@ async function createBackupDocument(nurseryId?: number): Promise<BackupDocument>
     }
     return {
       format: 'my-nursery-mysql-backup-v1',
-      database: process.env.DB_DATABASE || '',
+      database: getDatabaseName(),
       nurseryId: nurseryId ?? null,
       createdAt: new Date().toISOString(),
       tables,

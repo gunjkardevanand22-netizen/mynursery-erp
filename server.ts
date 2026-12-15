@@ -128,7 +128,13 @@ async function startServer() {
     await database.initializeDatabase();
 
     const { runDatabaseMigrations } = await import('./server/migrations.ts');
-    await runDatabaseMigrations();
+    const migrationStatus = await runDatabaseMigrations();
+    console.info(
+      `[database] Schema migrations ready at version ${migrationStatus.currentVersion}` +
+      (migrationStatus.appliedNow.length > 0
+        ? `; applied ${migrationStatus.appliedNow.map((version) => `v${version}`).join(', ')}`
+        : '; no pending migrations')
+    );
 
     const [
       { ensureDailyAutoBackup },

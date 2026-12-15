@@ -1,5 +1,10 @@
 # Production Deployment Runbook
 
+For the currently deployed Render service and its existing TiDB database, use
+the [existing Render + TiDB redeployment guide](./REDEPLOY_EXISTING_RENDER_TIDB.md).
+The generic instructions below describe a separate fresh-install scenario; do
+not follow their database creation steps for the production redeployment.
+
 This runbook deploys the existing My Nursery ERP as a single-origin Node.js
 service: the Express API serves the built Vite application and PWA assets. It
 does not create or populate a demo workspace.
