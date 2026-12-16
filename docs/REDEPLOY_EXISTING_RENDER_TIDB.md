@@ -120,9 +120,13 @@ The existing service is configured for **Auto Deploy: On Commit** to `main`
 (verified 2026-12-16). However, the service remained on `cac5156` after `main`
 advanced to `d4caaac`; the deploy history showed only manual deployments. A
 manual deployment of `d4caaac` completed successfully. The reason the expected
-auto-deploy did not occur is unconfirmed. For future releases, check the
-service's Deploys page after pushing and verify the source SHA. Do not start a
-second deployment while an auto-deploy is running.
+auto-deploy did not occur is unconfirmed. A later push of `cc54c4b` (docs and
+the standalone publisher tool; no server runtime changes) also did not trigger
+a deploy, so auto-deploy is not currently reliable. The Render server remains
+on `d4caaac`, the latest server-code commit. For future server releases, check
+the service's Deploys page after pushing and verify the source SHA. Use a
+manual deploy until webhook delivery is verified. Do not start a second
+deployment while an auto-deploy is running.
 
 If auto-deploy does not start, confirm the branch and latest commit before using
 the existing service's **Manual Deploy -> Deploy latest commit**. Do not choose
@@ -173,9 +177,9 @@ clients, then add these Render ranges and any approved operational ranges and
 verify application connectivity. `publisher-tools/license-manager.mjs` also
 connects directly from the publisher operator's machine; determine that
 operator's egress range before restricting access. The tool now supports the
-production DB aliases and verified TLS in this worktree, but the change is not
-in the deployed commit until committed and released. Do not leave an
-unrestricted allow rule as a workaround.
+production DB aliases and verified TLS, and the change is on `main` in
+`cc54c4b`. It is a standalone publisher-side tool, not part of the Render
+server runtime. Do not leave an unrestricted allow rule as a workaround.
 
 In the TiDB Cloud SQL Editor, select the existing `my_nursery` database and
 check migration history:
