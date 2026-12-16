@@ -7,7 +7,9 @@ production credentials.
 ## Existing infrastructure
 
 - Render service: `mynursery-erp`
-- Render service ID: `srv-dcbrr4ec6qcc73cou4rg`
+- Render service ID: `srv-dccsfitbedkc73euf2k0`
+- Render hostname: `mynursery-erp-tfdv.onrender.com`
+- Render region/plan: Oregon (US West), Free
 - GitHub branch: `main`
 - TiDB database: `my_nursery`
 - TiDB cluster: existing active MySQL-compatible cluster in Singapore
@@ -66,39 +68,33 @@ connection requires a custom CA.
 
 ## 2. Back up and prepare the release
 
-1. Verify a current, restorable TiDB provider backup/recovery point and its
-   restore procedure before deployment. The app's local JSON backup is not a
-   durable production backup: the current Render Free service has no persistent
-   disk. On 2026-12-15, TiDB showed a successful daily snapshot from
-   `2026-12-14 18:00:30 UTC`, expiring `2026-12-15 18:00:30 UTC`; the next
-   scheduled snapshot was due at `2026-12-15 18:00 UTC`. Do not deploy until a
-   sufficiently current snapshot is confirmed Succeeded. Restore has not been
-   rehearsed.
-2. The existing TiDB database was read-only inspected on 2026-12-15:
-   `schema_migrations` is at version 17; current source includes versions 1
-   through 20, so only v18-v20 are pending. The target tables
-   `nursery_memberships`, `offline_mutation_receipts`, and
-   `offline_resource_revisions` were absent. The already-applied migrations
-   v14 and v15 are not pending.
-3. The pending migrations are additive: v18 creates `nursery_memberships` and
-   backfills eligible non-super-admin users; current data predicts 3 membership
-   rows (2 owners and 1 staff), with no orphan tenant users found. Versions 19
-   and 20 create the offline idempotency and resource-revision tables. No
-   pending migration contains `DROP`, `TRUNCATE`, or `DELETE`. Do not run
-   migration SQL manually. Startup checks the DB connection, initializes the
-   base schema, then applies numbered migrations. The migration runner also
-   creates a local pre-migration JSON backup, which is not durable on this
-   Render service. DDL permissions are required; MySQL-compatible DDL may not
-   roll back transactionally, so inspect `schema_migrations` and the target
-   tables before retrying a failed migration.
-4. No TiDB-specific migration rehearsal or restore rehearsal has been completed.
-   Do not create a replacement production database for rehearsal. Use an
-   already provisioned isolated TiDB-compatible environment if one is
-   available; a MariaDB rehearsal alone does not certify TiDB behavior.
+1. TiDB showed a successful provider backup from `2026-12-15 18:00:45 UTC`,
+   expiring `2026-12-16 18:00:45 UTC`. This snapshot was still within its
+   retention window before the 2026-12-16 deployment. Restore has not been
+   rehearsed; verify a fresh successful provider backup and a restorable
+   recovery point before every future release. The app's local JSON backup is
+   not durable because the Render Free service has no persistent disk.
+2. Read-only inspection immediately before the 2026-12-16 deployment showed
+   `schema_migrations` at version 17 and the v18-v20 target tables absent.
+   After the successful deployment of `d4caaac`, a read-only query confirmed
+   version 20, all three target tables, and three `nursery_memberships` rows.
+3. Before deployment, the user aggregate showed two `nursery_admin`, one
+   `nursery_user`, and one `super_admin`; all three tenant users had a
+   `nursery_id`. Migration v18 created memberships and backfilled two owners
+   and one staff member. Versions 19 and 20 created the offline idempotency
+   and resource-revision tables. These migrations were applied successfully
+   on TiDB; do not run migration SQL manually. The local pre-migration JSON
+   backup is not a durable recovery point. Inspect `schema_migrations` and
+   target tables before retrying any failed migration because MySQL-compatible
+   DDL may not roll back transactionally.
+4. No TiDB-specific migration rehearsal or restore rehearsal was completed
+   before the deployment. Do not create a replacement production database for
+   rehearsal. Use an already provisioned isolated TiDB-compatible environment
+   if available; a MariaDB rehearsal alone does not certify TiDB behavior.
 5. Production baseline counts recorded on 2026-12-15 were: nurseries 2, users
    4, products 135, sales 2, purchases 3, inventory batches 4, bookings 1,
-   salary records 0. Compare these after rollout; the expected v18 effect is
-   limited to the three membership rows.
+   salary records 0. The expected v18 change was limited to three membership
+   rows; post-deploy verification confirmed three rows.
 6. In PowerShell, validate the intended checkout:
 
    ```powershell
@@ -108,10 +104,9 @@ connection requires a custom CA.
    npm run check
    ```
 
-7. Only after the current backup and all release gates are verified, commit and
-   push the intended changes to `main`. The existing Render service is
-   configured to auto-deploy on commit, so this push triggers the production
-   rollout. Never stage `.env` files containing credentials:
+7. The 2026-12-16 deployment of the existing `main` commit `d4caaac` is
+   complete. For future releases, commit and push only after backup and release
+   checks pass. Never stage `.env` files containing credentials:
 
    ```powershell
    git add <intended-files>
@@ -122,10 +117,12 @@ connection requires a custom CA.
 ## 3. Deploy to the existing Render service
 
 The existing service is configured for **Auto Deploy: On Commit** to `main`
-(verified 2026-12-15). After the backup gate and release checks pass, pushing
-the intended commit to `main` should trigger the rollout. Monitor that
-deployment in the existing service's **Deploys** and **Logs** pages; do not
-start a second manual deployment while the auto-deploy is running.
+(verified 2026-12-16). However, the service remained on `cac5156` after `main`
+advanced to `d4caaac`; the deploy history showed only manual deployments. A
+manual deployment of `d4caaac` completed successfully. The reason the expected
+auto-deploy did not occur is unconfirmed. For future releases, check the
+service's Deploys page after pushing and verify the source SHA. Do not start a
+second deployment while an auto-deploy is running.
 
 If auto-deploy does not start, confirm the branch and latest commit before using
 the existing service's **Manual Deploy -> Deploy latest commit**. Do not choose
@@ -137,35 +134,48 @@ Alternatively, after installing and authenticating the Render CLI with
 auto-deploy did not already start:
 
 ```powershell
-render deploys create srv-dcbrr4ec6qcc73cou4rg --wait --output text
+render deploys create srv-dccsfitbedkc73euf2k0 --wait --output text
 ```
 
 This deploys the latest commit on the service's linked branch to the existing
 service. Never run `render services create`.
 
-## 4. Verify startup, schema, and application
+## 4. Latest deployment and verification
 
-As observed on 2026-12-15, the most recent successful Render deploy was
-`011b2f9`; the most recent deploy `1517c77` failed during DB configuration
-validation. The current `/health` probe returned HTTP 502. In the existing
-Render service's **Deploys** and **Logs** pages, verify:
+The 2026-12-16 manual deployment `dep-dch3dvdg1s2s73b6qjlg` of commit
+`d4caaac` reached **Live** in 1m 1s. Post-deploy checks returned:
 
-1. The deploy references the intended commit and reaches **Live**.
-2. Logs include the database connection success message.
-3. Logs report the migration version and whether migrations were applied.
-4. Logs report that startup completed.
+- `/health`: HTTP 200, `status: ok`
+- `/api/health`: HTTP 200, `status: ok`
+- `/api/auth/status`: HTTP 200, `hasSuperAdmin: true`
+- Unauthenticated `/api/dashboard`: HTTP 401, `Authentication required`
+- Homepage: HTTP 200
+- TiDB: migration version 20, all three v18-v20 target tables present, three
+  membership rows
 
 From PowerShell, check both health endpoints:
 
 ```powershell
-curl.exe -i --max-time 60 https://mynursery-erp.onrender.com/health
-curl.exe -i --max-time 60 https://mynursery-erp.onrender.com/api/health
+curl.exe -i --max-time 90 https://mynursery-erp-tfdv.onrender.com/health
+curl.exe -i --max-time 90 https://mynursery-erp-tfdv.onrender.com/api/health
 ```
 
-Both should return HTTP 200 and `"status":"ok"`. HTTP 503 means initialization
-is still incomplete; HTTP 502 or Render's `no-deploy` response means there is no
-live service instance. Do not treat a successful build or Git push as proof of
-production health.
+Both should return HTTP 200 and `"status":"ok"`. Render Free services spin down
+after inactivity and can delay requests by 50 seconds or more. The previously
+observed app-generated `{"status":"starting"}` 503 aligned with a logged
+successful cold start; the current post-deploy health checks passed. Do not
+treat a successful build or Git push alone as proof of production health.
+
+Render's current outbound IP ranges are `74.220.48.0/24` and
+`74.220.56.0/24` (shared Oregon ranges). TiDB currently allows all public IPv4
+addresses. Before restricting the TiDB allowlist, inventory all legitimate
+clients, then add these Render ranges and any approved operational ranges and
+verify application connectivity. `publisher-tools/license-manager.mjs` also
+connects directly from the publisher operator's machine; determine that
+operator's egress range before restricting access. The tool now supports the
+production DB aliases and verified TLS in this worktree, but the change is not
+in the deployed commit until committed and released. Do not leave an
+unrestricted allow rule as a workaround.
 
 In the TiDB Cloud SQL Editor, select the existing `my_nursery` database and
 check migration history:

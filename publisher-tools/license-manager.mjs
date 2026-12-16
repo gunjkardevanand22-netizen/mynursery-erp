@@ -68,18 +68,46 @@ function ensurePrivateDir() {
 
 async function openRegistry() {
   ensurePrivateDir();
-  const { DB_HOST, DB_DATABASE, DB_USERNAME } = process.env;
-  if (!DB_HOST || !DB_DATABASE || !DB_USERNAME) {
-    throw new Error('DB_HOST, DB_DATABASE, and DB_USERNAME are required.');
+  const databaseHost = process.env.DB_HOST?.trim();
+  const databaseName = process.env.DB_NAME?.trim() || process.env.DB_DATABASE?.trim();
+  const databaseUser = process.env.DB_USER?.trim() || process.env.DB_USERNAME?.trim();
+  const databasePassword = process.env.DB_PASSWORD ?? '';
+  const databasePort = Number(process.env.DB_PORT || 3306);
+  const databaseSslSetting = process.env.DB_SSL?.trim().toLowerCase();
+  const databaseSslCa = process.env.DB_SSL_CA?.replace(/\\n/g, '\n').trim();
+  const isProduction = process.env.NODE_ENV === 'production';
+  const databaseSslEnabled = isProduction || databaseSslSetting === 'true';
+
+  if (!databaseHost || !databaseName || !databaseUser) {
+    throw new Error('Set DB_HOST, DB_NAME (or DB_DATABASE), and DB_USER (or DB_USERNAME).');
   }
+  if (databaseHost.includes('://')) {
+    throw new Error('DB_HOST must be a hostname only; DATABASE_URL is not used.');
+  }
+  if (isProduction && !databasePassword) {
+    throw new Error('DB_PASSWORD must be configured in production.');
+  }
+  if (!Number.isInteger(databasePort) || databasePort < 1 || databasePort > 65535) {
+    throw new Error('DB_PORT must be a valid TCP port number.');
+  }
+  if (databaseSslSetting && !['true', 'false'].includes(databaseSslSetting)) {
+    throw new Error('DB_SSL must be set to true or false.');
+  }
+  if (isProduction && databaseSslSetting === 'false') {
+    throw new Error('DB_SSL cannot be disabled in production.');
+  }
+
   const db = await mysql.createConnection({
-    host: DB_HOST,
-    port: Number(process.env.DB_PORT || 3306),
-    database: DB_DATABASE,
-    user: DB_USERNAME,
-    password: process.env.DB_PASSWORD || '',
+    host: databaseHost,
+    port: databasePort,
+    database: databaseName,
+    user: databaseUser,
+    password: databasePassword,
     charset: 'utf8mb4',
     dateStrings: true,
+    ssl: databaseSslEnabled
+      ? { rejectUnauthorized: true, ...(databaseSslCa ? { ca: databaseSslCa } : {}) }
+      : undefined,
   });
   const schemaStatements = [
     `CREATE TABLE IF NOT EXISTS publisher_customers (
