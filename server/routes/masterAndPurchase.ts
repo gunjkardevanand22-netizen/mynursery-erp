@@ -1,6 +1,6 @@
 import type { Express, Response } from 'express';
 import { getDb, logAudit, nextCode, runInTransaction, todayISO } from '../db.ts';
-import { requireNurseryAdmin, requireTenantAuth, type AuthenticatedRequest } from '../auth.ts';
+import { requireNurseryManager, requireTenantAuth, type AuthenticatedRequest } from '../auth.ts';
 import { convertUnitQuantity, getUnitFactor } from '../unitConversion.ts';
 import { calculateSeedPacketPurchase } from '../seedPacketsDomain.ts';
 import { isValidIdempotencyKey } from '../paymentDomain.ts';
@@ -70,7 +70,7 @@ export function registerMasterAndPurchaseRoutes(app: Express): void {
     res.json({ categories: rows });
   });
 
-  app.post('/api/categories', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/categories', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const nurseryId = getNurseryId(req);
     const name = toStr(req.body?.name);
     const nameMr = toStr(req.body?.name_mr);
@@ -127,7 +127,7 @@ export function registerMasterAndPurchaseRoutes(app: Express): void {
     res.json({ products: rows });
   });
 
-  app.post('/api/products', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/products', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const nurseryId = getNurseryId(req);
     const name = toStr(req.body?.name);
     const nameMr = toStr(req.body?.name_mr);
@@ -178,7 +178,7 @@ export function registerMasterAndPurchaseRoutes(app: Express): void {
     res.status(201).json({ product: created });
   });
 
-  app.put('/api/products/:id', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.put('/api/products/:id', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const id = toNum(req.params.id);
     const nurseryId = getNurseryId(req);
     const db = getDb();
@@ -223,8 +223,22 @@ export function registerMasterAndPurchaseRoutes(app: Express): void {
     res.json({ ok: true });
   });
 
+  app.delete('/api/products/:id', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
+    const id = toNum(req.params.id);
+    const nurseryId = getNurseryId(req);
+    const result = await getDb()
+      .prepare('UPDATE products SET is_active = 0 WHERE id = ? AND nursery_id = ? AND is_active = 1')
+      .run(id, nurseryId);
+    if (result.changes === 0) {
+      res.status(404).json({ error: 'Product not found.' });
+      return;
+    }
+    await logAudit((req.user?.id || null), 'DELETE', 'product', id, `Deactivated product ${id}`);
+    res.json({ ok: true });
+  });
+
   // Optional Indian Nursery Master Product Catalog loader (Products only, zero fake inventory)
-  app.post('/api/products/load-catalog', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/products/load-catalog', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const nurseryId = getNurseryId(req);
     const db = getDb();
     const cats = await db.prepare('SELECT id, name, product_type FROM categories WHERE nursery_id = ?').all(nurseryId) as Array<{
@@ -333,7 +347,7 @@ export function registerMasterAndPurchaseRoutes(app: Express): void {
     res.json({ supplier, purchases, payments, returns });
   });
 
-  app.post('/api/suppliers', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/suppliers', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const nurseryId = getNurseryId(req);
     const name = toStr(req.body?.name);
     const mobile = toStr(req.body?.mobile);
@@ -438,7 +452,7 @@ export function registerMasterAndPurchaseRoutes(app: Express): void {
     res.json({ purchase, items, payments });
   });
 
-  app.post('/api/purchases', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/purchases', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const nurseryId = getNurseryId(req);
     const body = req.body ?? {};
     const purchaseType = body.purchase_type === 'PLANT' ? 'PLANT' : 'GENERAL';
@@ -965,7 +979,7 @@ export function registerMasterAndPurchaseRoutes(app: Express): void {
     }
   });
 
-  app.post('/api/purchases/:id/payments', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/purchases/:id/payments', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const purchaseId = toNum(req.params.id);
     const nurseryId = getNurseryId(req);
     const amount = toNum(req.body?.amount);
@@ -1059,7 +1073,7 @@ export function registerMasterAndPurchaseRoutes(app: Express): void {
     res.json({ returns: rows });
   });
 
-  app.post('/api/purchase-returns', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/purchase-returns', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const nurseryId = getNurseryId(req);
     const purchaseId = toNum(req.body?.purchase_id);
     const batchId = toNum(req.body?.inventory_batch_id);
@@ -1229,7 +1243,7 @@ export function registerMasterAndPurchaseRoutes(app: Express): void {
     res.json({ adjustments: rows });
   });
 
-  app.post('/api/stock/adjustments', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/stock/adjustments', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const nurseryId = getNurseryId(req);
     const batchId = toNum(req.body?.inventory_batch_id);
     const adjType = toStr(req.body?.adjustment_type); // ADD | REDUCE | DAMAGE | WASTAGE | TRAY_RETURN | TRAY_LOST

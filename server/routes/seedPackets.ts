@@ -1,6 +1,6 @@
 import type { Express, Response } from 'express';
 import { getDb, logAudit } from '../db.ts';
-import { requireNurseryAdmin, requireTenantAuth, type AuthenticatedRequest } from '../auth.ts';
+import { requireNurseryManager, requireTenantAuth, type AuthenticatedRequest } from '../auth.ts';
 import { summarizeSeedPacketStock } from '../seedPacketsDomain.ts';
 
 function toText(value: unknown): string {
@@ -148,7 +148,7 @@ export function registerSeedPacketRoutes(app: Express): void {
     res.json({ transactions });
   });
 
-  app.post('/api/seed-packets/configurations', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/seed-packets/configurations', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const input = parseConfiguration(req.body ?? {});
     if (!input) {
       res.status(400).json({ error: 'Provide a seed product, crop, positive packet weight, whole seed count, valid price, supplier, and valid expiry date.' });
@@ -181,7 +181,7 @@ export function registerSeedPacketRoutes(app: Express): void {
     }
   });
 
-  app.put('/api/seed-packets/configurations/:id', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.put('/api/seed-packets/configurations/:id', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const id = toNumber(req.params.id);
     const input = parseConfiguration(req.body ?? {});
     const isActive = req.body?.is_active === false || req.body?.is_active === 0 ? 0 : 1;

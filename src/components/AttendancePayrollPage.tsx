@@ -126,7 +126,7 @@ export const AttendancePayrollPage: React.FC<{
   notify: (type: 'success' | 'error', text: string) => void;
 }> = ({ user, lang, notify }) => {
   const isMr = lang === 'mr';
-  const isAdmin = user.role === 'nursery_admin';
+  const isAdmin = user.role === 'nursery_admin' || user.role === 'nursery_manager';
   const text = (en: string, mr: string) => isMr ? mr : en;
   const [tab, setTab] = useState<HrTab>('attendance');
   const [workers, setWorkers] = useState<Worker[]>([]);

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Search, Plus, Download, PackageCheck, RefreshCw } from 'lucide-react';
+import { Search, Plus, Download, PackageCheck, RefreshCw, Trash2 } from 'lucide-react';
 import { ApiError, apiFetch, exportToCsv, formatDate, formatINR, formatNumber, todayISO } from '../lib/api.ts';
 import { getProductTypeLabel, getStatusLabel, tr, type Lang } from '../i18n/translations.ts';
 import { UnitsManagementPage } from './UnitsManagementPage.tsx';
@@ -273,6 +273,22 @@ export const StockAndProductsPage: React.FC<{
         return;
       }
       notify('error', err instanceof Error ? err.message : 'Save failed');
+    }
+  };
+
+  const deactivateProduct = async (product: Product) => {
+    const confirmed = window.confirm(
+      lang === 'mr'
+        ? `${product.name} बंद करायचे? जुने व्यवहार आणि साठा इतिहास जतन राहील.`
+        : `Deactivate ${product.name}? Existing transactions and stock history will be preserved.`
+    );
+    if (!confirmed) return;
+    try {
+      await apiFetch(`/api/products/${product.id}`, { method: 'DELETE' });
+      notify('success', lang === 'mr' ? 'उत्पादन बंद केले.' : 'Product deactivated.');
+      await loadData();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Could not deactivate product.');
     }
   };
 
@@ -642,6 +658,11 @@ export const StockAndProductsPage: React.FC<{
                         <td className="py-2.5 px-3">
                           <div className="font-medium text-slate-900">
                             {lang === 'mr' && p.name_mr ? p.name_mr : p.name}
+                            {p.is_active !== 1 && (
+                              <span className="ml-2 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600">
+                                {lang === 'mr' ? 'बंद' : 'Inactive'}
+                              </span>
+                            )}
                           </div>
                           <div className="text-xs text-slate-500">
                             {getProductTypeLabel(p.product_type, lang)}
@@ -665,13 +686,26 @@ export const StockAndProductsPage: React.FC<{
                           {formatINR(p.default_selling_rate)}
                         </td>
                         <td className="py-2.5 px-3 text-right">
-                          <button
-                            type="button"
-                            onClick={() => openEditProduct(p)}
-                            className="text-xs font-medium text-green-700 hover:underline"
-                          >
-                            {tr('edit', lang)}
-                          </button>
+                          <div className="inline-flex items-center gap-3">
+                            <button
+                              type="button"
+                              onClick={() => openEditProduct(p)}
+                              className="text-xs font-medium text-green-700 hover:underline"
+                            >
+                              {tr('edit', lang)}
+                            </button>
+                            {p.is_active === 1 && (
+                              <button
+                                type="button"
+                                onClick={() => void deactivateProduct(p)}
+                                className="inline-flex items-center gap-1 text-xs font-medium text-red-700 hover:underline"
+                                aria-label={`${lang === 'mr' ? 'उत्पादन बंद करा' : 'Deactivate'} ${p.name}`}
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                                {lang === 'mr' ? 'बंद करा' : 'Delete'}
+                              </button>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     ))}

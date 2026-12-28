@@ -1,6 +1,6 @@
 import type { Express, Response } from 'express';
 import { getDb, runInTransaction, type DatabaseConnection } from '../db.ts';
-import { requireNurseryAdmin, requireTenantAuth, type AuthenticatedRequest } from '../auth.ts';
+import { requireNurseryManager, requireTenantAuth, type AuthenticatedRequest } from '../auth.ts';
 import {
   calculatePayrollBase,
   calculatePayableDays,
@@ -173,7 +173,7 @@ async function assertAttendanceWritable(
 }
 
 export function registerHrRoutes(app: Express): void {
-  app.get('/api/hr/workers', requireNurseryAdmin, async (req: AuthenticatedRequest, res) => {
+  app.get('/api/hr/workers', requireNurseryManager, async (req: AuthenticatedRequest, res) => {
     res.json({ workers: await getWorkers(getDb(), nurseryId(req)) });
   });
 
@@ -216,7 +216,7 @@ export function registerHrRoutes(app: Express): void {
     });
   });
 
-  app.get('/api/attendance/summary', requireNurseryAdmin, async (req: AuthenticatedRequest, res) => {
+  app.get('/api/attendance/summary', requireNurseryManager, async (req: AuthenticatedRequest, res) => {
     const period = toText(req.query.month);
     const range = parseMonth(period);
     if (!range) {
@@ -245,7 +245,7 @@ export function registerHrRoutes(app: Express): void {
     res.json({ month: period, records });
   });
 
-  app.post('/api/attendance', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/attendance', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const date = toText(req.body?.date);
     const entries: unknown[] = req.body?.entries;
     if (!isValidIsoDate(date) || !Array.isArray(entries) || entries.length > 500) {
@@ -291,7 +291,7 @@ export function registerHrRoutes(app: Express): void {
     res.json({ ok: true, saved: entries.length });
   });
 
-  app.get('/api/attendance/period', requireNurseryAdmin, async (req: AuthenticatedRequest, res) => {
+  app.get('/api/attendance/period', requireNurseryManager, async (req: AuthenticatedRequest, res) => {
     const month = toText(req.query.month);
     if (!parseMonth(month)) {
       res.status(400).json({ error: 'Attendance month must use YYYY-MM format.' });
@@ -304,7 +304,7 @@ export function registerHrRoutes(app: Express): void {
     res.json({ month, status: period?.status ?? 'OPEN', verified_at: period?.verified_at ?? null });
   });
 
-  app.post('/api/attendance/period/:month/verify', requireNurseryAdmin, async (req: AuthenticatedRequest, res) => {
+  app.post('/api/attendance/period/:month/verify', requireNurseryManager, async (req: AuthenticatedRequest, res) => {
     const month = toText(req.params.month);
     if (!parseMonth(month)) {
       res.status(400).json({ error: 'Attendance month must use YYYY-MM format.' });
@@ -329,7 +329,7 @@ export function registerHrRoutes(app: Express): void {
     res.json({ month, status: 'VERIFIED' });
   });
 
-  app.post('/api/attendance/period/:month/reopen', requireNurseryAdmin, async (req: AuthenticatedRequest, res) => {
+  app.post('/api/attendance/period/:month/reopen', requireNurseryManager, async (req: AuthenticatedRequest, res) => {
     const month = toText(req.params.month);
     if (!parseMonth(month)) {
       res.status(400).json({ error: 'Attendance month must use YYYY-MM format.' });
@@ -361,7 +361,7 @@ export function registerHrRoutes(app: Express): void {
     res.json({ month, status: 'OPEN' });
   });
 
-  app.put('/api/payroll/profiles', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.put('/api/payroll/profiles', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const workerType = toText(req.body?.worker_type).toUpperCase() as WorkerType;
     const workerId = toNumber(req.body?.worker_id);
     const rateAmount = toNumber(req.body?.rate_amount);
@@ -437,7 +437,7 @@ export function registerHrRoutes(app: Express): void {
     res.json({ ok: true });
   });
 
-  app.get('/api/payroll/profiles/:workerType/:workerId/history', requireNurseryAdmin, async (req, res) => {
+  app.get('/api/payroll/profiles/:workerType/:workerId/history', requireNurseryManager, async (req, res) => {
     const workerType = toText(req.params.workerType).toUpperCase() as WorkerType;
     const workerId = toNumber(req.params.workerId);
     if (!['STAFF', 'LABOUR'].includes(workerType) || !Number.isInteger(workerId) || workerId <= 0) {
@@ -455,7 +455,7 @@ export function registerHrRoutes(app: Express): void {
     res.json({ history });
   });
 
-  app.get('/api/payroll', requireNurseryAdmin, async (req: AuthenticatedRequest, res) => {
+  app.get('/api/payroll', requireNurseryManager, async (req: AuthenticatedRequest, res) => {
     const period = toText(req.query.month);
     if (!parseMonth(period)) {
       res.status(400).json({ error: 'Payroll month must use YYYY-MM format.' });
@@ -474,7 +474,7 @@ export function registerHrRoutes(app: Express): void {
     res.json({ month: period, records: rows });
   });
 
-  app.post('/api/payroll/generate', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/payroll/generate', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const period = toText(req.body?.month);
     const range = parseMonth(period);
     if (!range) {
@@ -604,7 +604,7 @@ export function registerHrRoutes(app: Express): void {
     res.json({ month: period, generated: result.generated });
   });
 
-  app.put('/api/payroll/:id', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.put('/api/payroll/:id', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const id = toNumber(req.params.id);
     const bonus = toNumber(req.body?.bonus_amount ?? 0);
     const deduction = toNumber(req.body?.deduction_amount ?? 0);
@@ -651,7 +651,7 @@ export function registerHrRoutes(app: Express): void {
     res.json({ ok: true, grossAmount: result.grossAmount, netAmount: result.netAmount });
   });
 
-  app.post('/api/payroll/:id/approve', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/payroll/:id/approve', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const id = toNumber(req.params.id);
     if (!Number.isInteger(id) || id <= 0) {
       res.status(400).json({ error: 'Payroll record ID is invalid.' });
@@ -689,7 +689,7 @@ export function registerHrRoutes(app: Express): void {
     res.json({ ok: true });
   });
 
-  app.post('/api/payroll/:id/payments', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/payroll/:id/payments', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const id = toNumber(req.params.id);
     const amount = toNumber(req.body?.amount);
     const paymentDate = toText(req.body?.payment_date);
@@ -795,7 +795,7 @@ export function registerHrRoutes(app: Express): void {
     res.json({ devices, mappings, imports });
   });
 
-  app.post('/api/biometric/devices', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/biometric/devices', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const deviceName = toText(req.body?.device_name);
     const provider = toText(req.body?.provider).toUpperCase();
     const identifier = toText(req.body?.device_identifier);
@@ -820,7 +820,7 @@ export function registerHrRoutes(app: Express): void {
     }
   });
 
-  app.post('/api/biometric/devices/:id/mappings', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/biometric/devices/:id/mappings', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const deviceId = toNumber(req.params.id);
     const externalWorkerId = toText(req.body?.external_worker_id);
     const workerType = toText(req.body?.worker_type).toUpperCase() as WorkerType;
@@ -860,7 +860,7 @@ export function registerHrRoutes(app: Express): void {
     }
   });
 
-  app.post('/api/biometric/import', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/biometric/import', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const csv = typeof req.body?.csv === 'string' ? req.body.csv : '';
     const filename = toText(req.body?.filename).slice(0, 255);
     const rawDeviceId = req.body?.device_id;

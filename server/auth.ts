@@ -1,7 +1,12 @@
 import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
 import { getDb, logAudit, runWithNurseryContext } from './db.ts';
-import { getSessionRoleForMembership } from './nurseryMemberships.ts';
+import {
+  getAuthorizedSessionRole,
+  getSessionRoleForMembership,
+  hasNurseryManagementAccess,
+  hasSuperAdminAccess,
+} from './nurseryMemberships.ts';
 import { hasValidPasswordLength } from './passwordPolicy.ts';
 
 function getSessionSecret(): string {
@@ -132,7 +137,8 @@ export async function requireAuth(req: AuthenticatedRequest, res: Response, next
     const dbUser = await getDb()
       .prepare(
         `SELECT u.id, u.username, u.name, u.role, u.is_active, u.nursery_id,
-                n.status AS nursery_status, m.role AS membership_role
+                n.status AS nursery_status, m.user_id AS membership_user_id,
+                m.nursery_id AS membership_nursery_id, m.role AS membership_role
          FROM users u LEFT JOIN nurseries n ON n.id = ?
          LEFT JOIN nursery_memberships m ON m.user_id = u.id AND m.nursery_id = ?
          WHERE u.id = ?`
@@ -146,6 +152,8 @@ export async function requireAuth(req: AuthenticatedRequest, res: Response, next
           is_active: number;
           nursery_id: number | null;
           nursery_status: string | null;
+          membership_user_id: number | null;
+          membership_nursery_id: number | null;
           membership_role: string | null;
         }
       | undefined;
@@ -157,12 +165,13 @@ export async function requireAuth(req: AuthenticatedRequest, res: Response, next
       res.status(403).json({ error: 'Super Admin sessions cannot be scoped to a nursery.' });
       return;
     }
-    const membershipRole = getSessionRoleForMembership(dbUser.membership_role);
-    if (dbUser.role !== 'super_admin' && (
-      !payload.nurseryId ||
-      !membershipRole ||
-      dbUser.nursery_status !== 'active'
-    )) {
+    const membershipRole = getAuthorizedSessionRole(dbUser.id, payload.nurseryId, {
+      userId: dbUser.membership_user_id,
+      nurseryId: dbUser.membership_nursery_id,
+      role: dbUser.membership_role,
+      nurseryStatus: dbUser.nursery_status,
+    });
+    if (dbUser.role !== 'super_admin' && !membershipRole) {
       res.status(403).json({ error: 'Nursery access is inactive or not assigned.' });
       return;
     }
@@ -205,7 +214,7 @@ export async function requireNurseryManager(
   next: NextFunction
 ): Promise<void> {
   await requireTenantAuth(req, res, () => {
-    if (!['nursery_admin', 'nursery_manager'].includes(req.user?.role ?? '')) {
+    if (!hasNurseryManagementAccess(req.user?.role)) {
       res.status(403).json({ error: 'Nursery manager access required.' });
       return;
     }
@@ -233,7 +242,7 @@ export async function requireSuperAdmin(
   next: NextFunction
 ): Promise<void> {
   await requireAuth(req, res, () => {
-    if (req.user?.role !== 'super_admin') {
+    if (!hasSuperAdminAccess(req.user?.role)) {
       res.status(403).json({ error: 'Super Admin access required.' });
       return;
     }

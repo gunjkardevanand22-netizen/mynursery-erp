@@ -163,7 +163,7 @@ export const TasksPage: React.FC<{
   notify: (type: 'success' | 'error', text: string) => void;
 }> = ({ user, lang, notify }) => {
   const isMr = lang === 'mr';
-  const isAdmin = user.role === 'nursery_admin';
+  const isAdmin = user.role === 'nursery_admin' || user.role === 'nursery_manager';
   const [view, setView] = useState<TaskView>('my');
   const [tasks, setTasks] = useState<TaskRow[]>([]);
   const [staff, setStaff] = useState<StaffOption[]>([]);

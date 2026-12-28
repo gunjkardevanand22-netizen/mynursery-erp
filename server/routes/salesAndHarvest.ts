@@ -1,6 +1,6 @@
 import type { Express, Response } from 'express';
 import { getDb, logAudit, nextCode, runInTransaction, todayISO } from '../db.ts';
-import { requireNurseryAdmin, requireTenantAuth, type AuthenticatedRequest } from '../auth.ts';
+import { requireNurseryManager, requireTenantAuth, type AuthenticatedRequest } from '../auth.ts';
 import { convertUnitQuantity, getUnitFactor } from '../unitConversion.ts';
 import { assertDiscountWithinAmount, assertSalesReturnWithinBalance } from '../salesDomain.ts';
 import { isValidIdempotencyKey } from '../paymentDomain.ts';
@@ -624,7 +624,7 @@ export function registerSalesAndHarvestRoutes(app: Express): void {
     }
   });
 
-  app.post('/api/sales/:id/payments', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/sales/:id/payments', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const saleId = toNum(req.params.id);
     const amount = toNum(req.body?.amount);
     const paymentDate = toStr(req.body?.payment_date) || todayISO();
@@ -701,7 +701,7 @@ export function registerSalesAndHarvestRoutes(app: Express): void {
     }
   });
 
-  app.post('/api/sales/:id/cancel', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/sales/:id/cancel', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const saleId = toNum(req.params.id);
     const reason = toStr(req.body?.reason) || 'Cancelled by owner';
     try {
@@ -795,7 +795,7 @@ export function registerSalesAndHarvestRoutes(app: Express): void {
     res.json({ returns: rows });
   });
 
-  app.post('/api/sales-returns', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/sales-returns', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const b = req.body ?? {};
     const saleId = toNum(b.sale_id);
     const productId = toNum(b.product_id);

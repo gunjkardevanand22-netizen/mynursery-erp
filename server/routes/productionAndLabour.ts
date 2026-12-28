@@ -1,6 +1,7 @@
 import type { Express, Response } from 'express';
 import { getDb, logAudit, nextCode, runInTransaction, todayISO } from '../db.ts';
-import { requireNurseryAdmin, requireTenantAuth, type AuthenticatedRequest } from '../auth.ts';
+import { requireNurseryManager, requireTenantAuth, type AuthenticatedRequest } from '../auth.ts';
+import { hasNurseryManagementAccess } from '../nurseryMemberships.ts';
 import { convertUnitQuantity, getUnitFactor } from '../unitConversion.ts';
 import { consumeSeedPackets } from '../seedPacketsDomain.ts';
 import { assertSaleableQuantityWithinHealthyStock, calculateProductionProgress } from '../productionDomain.ts';
@@ -130,7 +131,7 @@ export function registerProductionAndLabourRoutes(app: Express): void {
     res.json({ batch, inputs, activities, labour, expenses });
   });
 
-  app.post('/api/production/batches', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/production/batches', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const b = req.body ?? {};
     const sowingDate = toStr(b.sowing_date) || todayISO();
     const seedBatchId = toNum(b.seed_batch_id);
@@ -450,7 +451,7 @@ export function registerProductionAndLabourRoutes(app: Express): void {
     }
   });
 
-  app.post('/api/production/batches/:id/consume', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/production/batches/:id/consume', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const batchId = toNum(req.params.id);
     const invBatchId = toNum(req.body?.inventory_batch_id);
     const enteredQty = toNum(req.body?.quantity_used);
@@ -525,7 +526,7 @@ export function registerProductionAndLabourRoutes(app: Express): void {
     }
   });
 
-  app.post('/api/production/batches/:id/return-trays', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/production/batches/:id/return-trays', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const batchId = toNum(req.params.id);
     const inputId = toNum(req.body?.production_input_id);
     const returnedQty = Math.max(0, toNum(req.body?.returned_qty));
@@ -619,7 +620,7 @@ export function registerProductionAndLabourRoutes(app: Express): void {
     }
   });
 
-  app.put('/api/production/batches/:id/progress', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.put('/api/production/batches/:id/progress', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const batchId = toNum(req.params.id);
     const b = req.body ?? {};
     try {
@@ -662,7 +663,7 @@ export function registerProductionAndLabourRoutes(app: Express): void {
     }
   });
 
-  app.post('/api/production/batches/:id/transfer-ready', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/production/batches/:id/transfer-ready', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const batchId = toNum(req.params.id);
     const healthyQty = toNum(req.body?.final_ready_qty);
     const sellingPrice = Math.max(0, toNum(req.body?.selling_price));
@@ -760,7 +761,7 @@ export function registerProductionAndLabourRoutes(app: Express): void {
 
   // ---------------- LABOUR MANAGEMENT ----------------
   app.get('/api/labour', requireTenantAuth, async (req: AuthenticatedRequest, res) => {
-    const rows = req.user?.role === 'nursery_admin'
+    const rows = hasNurseryManagementAccess(req.user?.role)
       ? await getDb()
         .prepare(
           `SELECT l.*,
@@ -779,7 +780,7 @@ export function registerProductionAndLabourRoutes(app: Express): void {
     res.json({ labour: rows });
   });
 
-  app.post('/api/labour', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/labour', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const name = toStr(req.body?.name);
     const mobile = toStr(req.body?.mobile);
     if (!name || !mobile) {
@@ -808,7 +809,7 @@ export function registerProductionAndLabourRoutes(app: Express): void {
     res.status(201).json({ labour: await getDb().prepare('SELECT * FROM labour WHERE id = ? AND nursery_id = ?').get(id, nurseryId(req)) });
   });
 
-  app.put('/api/labour/:id', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.put('/api/labour/:id', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const id = toNum(req.params.id);
     const name = toStr(req.body?.name);
     const mobile = toStr(req.body?.mobile);
@@ -849,7 +850,7 @@ export function registerProductionAndLabourRoutes(app: Express): void {
     });
   });
 
-  app.get('/api/labour/entries', requireNurseryAdmin, async (req: AuthenticatedRequest, res) => {
+  app.get('/api/labour/entries', requireNurseryManager, async (req: AuthenticatedRequest, res) => {
     const labourId = toNum(req.query.labour_id);
     const from = toStr(req.query.from);
     const to = toStr(req.query.to);
@@ -877,7 +878,7 @@ export function registerProductionAndLabourRoutes(app: Express): void {
     res.json({ entries: await getDb().prepare(sql).all(...params) });
   });
 
-  app.post('/api/labour/entries', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/labour/entries', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const b = req.body ?? {};
     const labourId = toNum(b.labour_id);
     const workDate = toStr(b.work_date) || todayISO();
@@ -932,7 +933,7 @@ export function registerProductionAndLabourRoutes(app: Express): void {
     }
   });
 
-  app.get('/api/labour/payments', requireNurseryAdmin, async (req: AuthenticatedRequest, res) => {
+  app.get('/api/labour/payments', requireNurseryManager, async (req: AuthenticatedRequest, res) => {
     const rows = await getDb()
       .prepare(
         `SELECT lp.*, l.name AS labour_name, le.entry_code
@@ -946,7 +947,7 @@ export function registerProductionAndLabourRoutes(app: Express): void {
     res.json({ payments: rows });
   });
 
-  app.post('/api/labour/payments', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/labour/payments', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const labourId = toNum(req.body?.labour_id);
     const rawEntryId = req.body?.labour_entry_id;
     const entryId = rawEntryId == null || rawEntryId === '' ? null : toNum(rawEntryId);
@@ -1050,7 +1051,7 @@ export function registerProductionAndLabourRoutes(app: Express): void {
     res.json({ categories: await getDb().prepare('SELECT * FROM expense_categories WHERE nursery_id = ? ORDER BY name ASC').all(nurseryId(req)) });
   });
 
-  app.post('/api/expense-categories', requireNurseryAdmin, async (req: AuthenticatedRequest, res) => {
+  app.post('/api/expense-categories', requireNurseryManager, async (req: AuthenticatedRequest, res) => {
     const name = toStr(req.body?.name);
     const nameMr = toStr(req.body?.name_mr);
     if (!name) {
@@ -1099,7 +1100,7 @@ export function registerProductionAndLabourRoutes(app: Express): void {
     res.json({ expenses: await getDb().prepare(sql).all(...params) });
   });
 
-  app.post('/api/expenses', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/expenses', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const b = req.body ?? {};
     const categoryId = toNum(b.category_id);
     const amount = toNum(b.amount);

@@ -1,6 +1,6 @@
 import type { Express, Response } from 'express';
 import { getDb, logAudit, nextCode, runInTransaction, todayISO } from '../db.ts';
-import { requireNurseryAdmin, requireTenantAuth, type AuthenticatedRequest } from '../auth.ts';
+import { requireNurseryManager, requireTenantAuth, type AuthenticatedRequest } from '../auth.ts';
 import { refundableAdvanceBalance } from '../bookingDomain.ts';
 import { canConvertDimensions, convertUnitQuantity, getUnitFactor } from '../unitConversion.ts';
 
@@ -158,7 +158,7 @@ export function registerUnitsAndBookingsRoutes(app: Express): void {
     res.json({ units: rows });
   });
 
-  app.post('/api/units', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/units', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const tenantId = nurseryId(req);
     const code = toStr(req.body?.code);
     const name = toStr(req.body?.name);
@@ -183,7 +183,7 @@ export function registerUnitsAndBookingsRoutes(app: Express): void {
     }
   });
 
-  app.put('/api/units/:id', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.put('/api/units/:id', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const tenantId = nurseryId(req);
     const id = toNum(req.params.id);
     const name = toStr(req.body?.name);
@@ -221,7 +221,7 @@ export function registerUnitsAndBookingsRoutes(app: Express): void {
     res.json({ conversions });
   });
 
-  app.post('/api/unit-conversions', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/unit-conversions', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const tenantId = nurseryId(req);
     const fromUnitId = toNum(req.body?.from_unit_id);
     const toUnitId = toNum(req.body?.to_unit_id);
@@ -261,7 +261,7 @@ export function registerUnitsAndBookingsRoutes(app: Express): void {
     res.json({ mappings });
   });
 
-  app.post('/api/tray-capacities', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/tray-capacities', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const tenantId = nurseryId(req);
     const trayProductId = toNum(req.body?.tray_product_id);
     const plantProductId = toNum(req.body?.plant_product_id);
@@ -413,7 +413,7 @@ export function registerUnitsAndBookingsRoutes(app: Express): void {
     res.json({ booking, items, payments, invoices, deliveries, refunds });
   });
 
-  app.post('/api/bookings', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/bookings', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const tenantId = nurseryId(req);
     const farmerId = toNum(req.body?.farmer_id);
     const items = Array.isArray(req.body?.items) ? req.body.items : [];
@@ -510,7 +510,7 @@ export function registerUnitsAndBookingsRoutes(app: Express): void {
     }
   });
 
-  app.post('/api/bookings/:id/reserve', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/bookings/:id/reserve', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const tenantId = nurseryId(req);
     const bookingId = toNum(req.params.id);
     try {
@@ -541,7 +541,7 @@ export function registerUnitsAndBookingsRoutes(app: Express): void {
     }
   });
 
-  app.post('/api/bookings/:id/payments', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/bookings/:id/payments', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const tenantId = nurseryId(req);
     const bookingId = toNum(req.params.id);
     const amount = toNum(req.body?.amount);
@@ -576,7 +576,7 @@ export function registerUnitsAndBookingsRoutes(app: Express): void {
     }
   });
 
-  app.post('/api/bookings/:id/payments/:paymentId/refunds', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/bookings/:id/payments/:paymentId/refunds', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const tenantId = nurseryId(req);
     const bookingId = toNum(req.params.id);
     const paymentId = toNum(req.params.paymentId);
@@ -632,7 +632,7 @@ export function registerUnitsAndBookingsRoutes(app: Express): void {
     }
   });
 
-  app.post('/api/bookings/:id/deliver', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/bookings/:id/deliver', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const tenantId = nurseryId(req);
     const bookingId = toNum(req.params.id);
     const deliveries = Array.isArray(req.body?.items) ? req.body.items : [];
@@ -866,7 +866,7 @@ export function registerUnitsAndBookingsRoutes(app: Express): void {
     }
   });
 
-  app.post('/api/bookings/:id/cancel', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/bookings/:id/cancel', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const tenantId = nurseryId(req);
     const bookingId = toNum(req.params.id);
     try {
@@ -889,7 +889,7 @@ export function registerUnitsAndBookingsRoutes(app: Express): void {
     }
   });
 
-  app.post('/api/bookings/:id/expire', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/bookings/:id/expire', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const tenantId = nurseryId(req);
     const bookingId = toNum(req.params.id);
     try {

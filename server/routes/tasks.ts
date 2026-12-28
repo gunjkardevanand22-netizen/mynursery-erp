@@ -1,6 +1,7 @@
 import type { Express, Response } from 'express';
 import { getDb, runInTransaction, todayISO, type DatabaseConnection } from '../db.ts';
-import { requireNurseryAdmin, requireTenantAuth, type AuthenticatedRequest } from '../auth.ts';
+import { requireNurseryManager, requireTenantAuth, type AuthenticatedRequest } from '../auth.ts';
+import { hasNurseryManagementAccess } from '../nurseryMemberships.ts';
 import { imageHasValidSignature, isIsoDate, nextDueDate, type TaskRecurrence } from '../taskDomain.ts';
 
 type TaskStatus = 'PENDING' | 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED';
@@ -48,7 +49,7 @@ async function getAccessibleTask(req: AuthenticatedRequest, id: number) {
   if (!task) return null;
   const user = req.user!;
   if (
-    user.role !== 'nursery_admin' &&
+    !hasNurseryManagementAccess(user.role) &&
     task.created_by !== user.id &&
     task.assigned_to_user_id !== user.id
   ) {
@@ -88,7 +89,7 @@ export function registerTaskRoutes(app: Express): void {
       WHERE t.nursery_id = ?`;
     const params: Array<string | number> = [nursery];
 
-    if (user.role !== 'nursery_admin') {
+    if (!hasNurseryManagementAccess(user.role)) {
       sql += ' AND (t.assigned_to_user_id = ? OR t.created_by = ?)';
       params.push(user.id, user.id);
     }
@@ -130,7 +131,7 @@ export function registerTaskRoutes(app: Express): void {
     res.json({ tasks: await getDb().prepare(sql).all(...params) });
   });
 
-  app.post('/api/tasks', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/tasks', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const nursery = tenantId(req);
     const body = req.body ?? {};
     const title = toStr(body.title);
@@ -202,7 +203,7 @@ export function registerTaskRoutes(app: Express): void {
     res.status(201).json({ id: created });
   });
 
-  app.put('/api/tasks/:id', requireNurseryAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  app.put('/api/tasks/:id', requireNurseryManager, async (req: AuthenticatedRequest, res: Response) => {
     const nursery = tenantId(req);
     const id = toNum(req.params.id);
     const body = req.body ?? {};
@@ -307,7 +308,7 @@ export function registerTaskRoutes(app: Express): void {
         if (!task) throw new Error('Task not found.');
         const user = req.user!;
         if (
-          user.role !== 'nursery_admin' &&
+          !hasNurseryManagementAccess(user.role) &&
           task.created_by !== user.id &&
           task.assigned_to_user_id !== user.id
         ) {

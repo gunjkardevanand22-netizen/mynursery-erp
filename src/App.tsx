@@ -526,6 +526,7 @@ export default function App() {
     );
   }
 
+  const canManageNurseryOperations = user.role === 'nursery_admin' || user.role === 'nursery_manager';
   const activeGroup = NAV_GROUPS.find((g) => g.id === section) ?? NAV_GROUPS[0];
 
   const renderNavItems = (isMobileDrawer: boolean) => (
@@ -536,7 +537,7 @@ export default function App() {
         const Icon = group.icon;
         const isActive = section === group.id;
         const children = group.children?.filter((child) =>
-          user?.role === 'nursery_admin'
+          canManageNurseryOperations
           || group.id !== 'labour'
           || !['labour_entry', 'labour_payments'].includes(child.sub)
         );
@@ -828,7 +829,7 @@ export default function App() {
               <LabourAndExpensesPage
                 mode="labour"
                 lang={lang}
-                isAdmin={user.role === 'nursery_admin'}
+                isAdmin={canManageNurseryOperations}
                 subView={subView}
                 onSubViewChange={setSubView}
                 notify={notify}
@@ -843,7 +844,7 @@ export default function App() {
               <LabourAndExpensesPage
                 mode="expenses"
                 lang={lang}
-                isAdmin={user.role === 'nursery_admin'}
+                isAdmin={canManageNurseryOperations}
                 subView={subView}
                 onSubViewChange={setSubView}
                 notify={notify}
