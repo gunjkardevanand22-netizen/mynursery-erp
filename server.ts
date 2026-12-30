@@ -8,6 +8,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseTrustProxyHops } from './server/config.ts';
+import { createOriginGuard, parseAllowedOrigins } from './server/originPolicy.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -21,9 +22,7 @@ async function startServer() {
   let closeDatabase: (() => Promise<void>) | undefined;
 
   app.set('trust proxy', parseTrustProxyHops(process.env.TRUST_PROXY_HOPS));
-  const allowedOrigins = new Set(
-    (process.env.CORS_ORIGINS || '').split(',').map((origin) => origin.trim()).filter(Boolean)
-  );
+  const allowedOrigins = parseAllowedOrigins(process.env.CORS_ORIGINS, process.env.RENDER_EXTERNAL_URL);
   app.use(helmet({
     contentSecurityPolicy: isProd
       ? {
@@ -44,28 +43,7 @@ async function startServer() {
       : false,
     strictTransportSecurity: isProd ? undefined : false,
   }));
-  app.use((req, res, next) => {
-    const origin = req.get('Origin');
-    if (!origin || origin === `${req.protocol}://${req.get('host')}`) {
-      next();
-      return;
-    }
-    if (!allowedOrigins.has(origin)) {
-      res.status(403).json({ error: 'Origin not allowed.' });
-      return;
-    }
-    res.setHeader('Access-Control-Allow-Origin', origin);
-    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, Idempotency-Key, X-Client-Edited-At, X-Client-Device-Id');
-    res.setHeader('Access-Control-Expose-Headers', 'X-Server-Time');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Max-Age', '600');
-    res.vary('Origin');
-    if (req.method === 'OPTIONS') {
-      res.sendStatus(204);
-      return;
-    }
-    next();
-  });
+  app.use(createOriginGuard(allowedOrigins));
   app.use((_req, res, next) => {
     res.setHeader('X-Server-Time', String(Date.now()));
     next();
