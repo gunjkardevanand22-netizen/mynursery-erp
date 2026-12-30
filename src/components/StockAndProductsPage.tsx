@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Search, Plus, Download, PackageCheck, RefreshCw, Trash2 } from 'lucide-react';
-import { ApiError, apiFetch, exportToCsv, formatDate, formatINR, formatNumber, todayISO } from '../lib/api.ts';
+import { ApiError, apiFetch, createIdempotencyKey, exportToCsv, formatDate, formatINR, formatNumber, todayISO } from '../lib/api.ts';
 import { getProductTypeLabel, getStatusLabel, tr, type Lang } from '../i18n/translations.ts';
+import { clearSafeFormDraft, loadSafeFormDraft, saveSafeFormDraft } from '../lib/formDrafts.ts';
 import { UnitsManagementPage } from './UnitsManagementPage.tsx';
 
 export interface Category {
@@ -77,6 +78,36 @@ export interface InventoryBatch {
   seed_brand?: string | null;
 }
 
+interface ProductForm {
+  name: string;
+  name_mr: string;
+  product_type: string;
+  category_id: number;
+  subcategory: string;
+  unit: string;
+  variety: string;
+  min_stock_level: number;
+  default_purchase_rate: number;
+  default_selling_rate: number;
+  is_reusable: boolean;
+  description: string;
+}
+
+const PRODUCT_DRAFT_FIELDS = [
+  'name',
+  'name_mr',
+  'product_type',
+  'category_id',
+  'subcategory',
+  'unit',
+  'variety',
+  'min_stock_level',
+  'default_purchase_rate',
+  'default_selling_rate',
+  'is_reusable',
+  'description',
+] as const satisfies readonly (keyof ProductForm)[];
+
 interface StockTransaction {
   id: number;
   tx_code: string;
@@ -106,10 +137,12 @@ const PRODUCT_TYPES = [
 
 export const StockAndProductsPage: React.FC<{
   lang: Lang;
+  userId: number;
+  nurseryId: number | null;
   subView: string;
   onSubViewChange: (sub: string) => void;
   notify: (type: 'success' | 'error', text: string) => void;
-}> = ({ lang, subView, onSubViewChange, notify }) => {
+}> = ({ lang, userId, nurseryId, subView, onSubViewChange, notify }) => {
   const [batches, setBatches] = useState<InventoryBatch[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
@@ -123,7 +156,7 @@ export const StockAndProductsPage: React.FC<{
   // Product Form Modal
   const [showProdModal, setShowProdModal] = useState(false);
   const [editingProd, setEditingProd] = useState<Product | null>(null);
-  const [prodForm, setProdForm] = useState({
+  const [prodForm, setProdForm] = useState<ProductForm>({
     name: '',
     name_mr: '',
     product_type: 'READY_PLANTS',
@@ -137,6 +170,37 @@ export const StockAndProductsPage: React.FC<{
     is_reusable: false,
     description: '',
   });
+  const productDraftKey = nurseryId && nurseryId > 0
+    ? `my-nursery:product-create:v1:${userId}:${nurseryId}`
+    : null;
+  const productDraftSubmissionKey = useRef<string | null>(null);
+  const submittedProductForm = useRef<string | null>(null);
+  const productSaveInFlight = useRef(false);
+  const [savingProduct, setSavingProduct] = useState(false);
+
+  useEffect(() => {
+    if (!productDraftKey) return;
+    const draft = loadSafeFormDraft<ProductForm>(productDraftKey, PRODUCT_DRAFT_FIELDS);
+    if (!draft) return;
+    setEditingProd(null);
+    productDraftSubmissionKey.current = draft.idempotencyKey;
+    setProdForm((current) => ({ ...current, ...draft.values }));
+    setShowProdModal(true);
+    notify('success', lang === 'mr' ? 'न जतन केलेला उत्पादन मसुदा पुनर्संचयित केला.' : 'Restored your unsaved product draft.');
+  }, [productDraftKey]);
+
+  useEffect(() => {
+    if (!productDraftKey || !showProdModal || editingProd) return;
+    const currentForm = JSON.stringify(prodForm);
+    if (submittedProductForm.current && submittedProductForm.current !== currentForm) {
+      productDraftSubmissionKey.current = createIdempotencyKey();
+      submittedProductForm.current = null;
+    }
+    if (!productDraftSubmissionKey.current) {
+      productDraftSubmissionKey.current = createIdempotencyKey();
+    }
+    saveSafeFormDraft(productDraftKey, prodForm, PRODUCT_DRAFT_FIELDS, productDraftSubmissionKey.current);
+  }, [productDraftKey, showProdModal, editingProd, prodForm]);
 
   // Category Form Modal
   const [showCatModal, setShowCatModal] = useState(false);
@@ -246,16 +310,32 @@ export const StockAndProductsPage: React.FC<{
 
   const saveProduct = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (productSaveInFlight.current) return;
+    productSaveInFlight.current = true;
+    setSavingProduct(true);
     try {
       if (editingProd) {
         await apiFetch(`/api/products/${editingProd.id}`, { method: 'PUT', body: JSON.stringify(prodForm) });
         notify('success', lang === 'mr' ? 'उत्पादन अद्ययावत केले.' : 'Product updated.');
       } else {
-        await apiFetch('/api/products', { method: 'POST', body: JSON.stringify(prodForm) });
+        const idempotencyKey = productDraftSubmissionKey.current ?? createIdempotencyKey();
+        productDraftSubmissionKey.current = idempotencyKey;
+        submittedProductForm.current = JSON.stringify(prodForm);
+        if (productDraftKey) {
+          saveSafeFormDraft(productDraftKey, prodForm, PRODUCT_DRAFT_FIELDS, idempotencyKey);
+        }
+        await apiFetch('/api/products', {
+          method: 'POST',
+          headers: { 'Idempotency-Key': idempotencyKey },
+          body: JSON.stringify(prodForm),
+        });
+        if (productDraftKey) clearSafeFormDraft(productDraftKey);
+        productDraftSubmissionKey.current = null;
+        submittedProductForm.current = null;
         notify('success', lang === 'mr' ? 'नवीन उत्पादन जतन केले.' : 'Product saved.');
       }
       setShowProdModal(false);
-      loadData();
+      void loadData();
     } catch (err) {
       if (editingProd && err instanceof ApiError && err.queuedMutationId) {
         const category = categories.find((item) => item.id === prodForm.category_id);
@@ -273,6 +353,9 @@ export const StockAndProductsPage: React.FC<{
         return;
       }
       notify('error', err instanceof Error ? err.message : 'Save failed');
+    } finally {
+      productSaveInFlight.current = false;
+      setSavingProduct(false);
     }
   };
 
@@ -999,13 +1082,19 @@ export const StockAndProductsPage: React.FC<{
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setShowProdModal(false)}
+                onClick={() => {
+                  if (!editingProd && productDraftKey) clearSafeFormDraft(productDraftKey);
+                  productDraftSubmissionKey.current = null;
+                  submittedProductForm.current = null;
+                  setShowProdModal(false);
+                }}
                 className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700"
               >
                 {tr('cancel', lang)}
               </button>
               <button
                 type="submit"
+                disabled={savingProduct}
                 className="rounded-lg bg-green-700 px-5 py-2 text-sm font-semibold text-white hover:bg-green-800"
               >
                 {tr('save', lang)}

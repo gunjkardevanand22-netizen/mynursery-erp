@@ -276,7 +276,6 @@ export default function App() {
 
   const [unreadCount, setUnreadCount] = useState(0);
   const [switchingNursery, setSwitchingNursery] = useState(false);
-  const [connectivityVersion, setConnectivityVersion] = useState(0);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const toastSeq = useRef(1);
 
@@ -351,17 +350,6 @@ export default function App() {
   useEffect(() => {
     loadHeaderContext();
   }, [loadHeaderContext, section]);
-
-  useEffect(() => {
-    const onOnline = () => setConnectivityVersion((version) => version + 1);
-    const onSyncComplete = () => setConnectivityVersion((version) => version + 1);
-    window.addEventListener('online', onOnline);
-    window.addEventListener('my-nursery-sync-complete', onSyncComplete);
-    return () => {
-      window.removeEventListener('online', onOnline);
-      window.removeEventListener('my-nursery-sync-complete', onSyncComplete);
-    };
-  }, []);
 
   useEffect(() => {
     if (!user || user.role === 'super_admin') return;
@@ -790,7 +778,7 @@ export default function App() {
         </header>
 
         {/* Active Page Body */}
-        <main key={`${user.nurseryId}:${connectivityVersion}`} className="flex-1 p-3 sm:p-5 lg:p-6 pb-20 md:pb-8 max-w-[1440px] w-full mx-auto">
+        <main key={user.nurseryId ?? 'unscoped'} className="flex-1 p-3 sm:p-5 lg:p-6 pb-20 md:pb-8 max-w-[1440px] w-full mx-auto">
           <Suspense fallback={<div className="min-h-48 flex items-center justify-center text-sm text-slate-600">{tr('loading', lang)}</div>}>
             {section === 'dashboard' && <DashboardPage lang={lang} onNavigate={navigateTo} />}
 
@@ -801,6 +789,8 @@ export default function App() {
             {section === 'stock' && subView !== 'seed_packets' && (
               <StockAndProductsPage
                 lang={lang}
+                userId={user.id}
+                nurseryId={user.nurseryId ?? null}
                 subView={subView}
                 onSubViewChange={setSubView}
                 notify={notify}
